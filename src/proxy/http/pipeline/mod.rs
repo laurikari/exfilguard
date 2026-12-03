@@ -53,7 +53,7 @@ mod tests {
     };
     use anyhow::Result;
     use http::Method;
-    use rustls::{RootCertStore, client::ClientConfig, crypto::ring};
+    use rustls::{RootCertStore, client::ClientConfig, crypto::aws_lc_rs};
     use std::{net::SocketAddr, sync::Arc, time::Instant};
     use tempfile::TempDir;
     use tokio::io::{AsyncReadExt, BufReader};
@@ -171,7 +171,7 @@ name = "allow"
     }
 
     fn build_test_client_config_with_alpn(protocols: Vec<Vec<u8>>) -> ClientConfig {
-        let provider = ring::default_provider();
+        let provider = aws_lc_rs::default_provider();
         let builder = ClientConfig::builder_with_provider(provider.into());
         let builder = builder.with_safe_default_protocol_versions().unwrap();
         let root_store = Arc::new(RootCertStore::empty());

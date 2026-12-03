@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use parking_lot::RwLock;
 use rustls::{
     ServerConfig,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use time::OffsetDateTime;
@@ -30,7 +30,7 @@ struct ServerIdentity {
 impl ServerIdentity {
     fn new(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Self> {
         let validity = super::validation::validate_server_certificate_chain(&chain)?;
-        let mut config = ServerConfig::builder_with_provider(ring::default_provider().into())
+        let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(chain, key)
@@ -231,10 +231,11 @@ mod tests {
                 let _ = tokio::io::copy(&mut read, &mut write).await;
             }
         });
-        let config = rustls::ClientConfig::builder_with_provider(ring::default_provider().into())
-            .with_safe_default_protocol_versions()?
-            .with_root_certificates(roots.clone())
-            .with_no_client_auth();
+        let config =
+            rustls::ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+                .with_safe_default_protocol_versions()?
+                .with_root_certificates(roots.clone())
+                .with_no_client_auth();
         Ok(TlsConnector::from(Arc::new(config))
             .connect(
                 ServerName::try_from("localhost")?,

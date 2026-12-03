@@ -2258,6 +2258,16 @@ async fn connect_bump_relays_https_response() -> Result<()> {
         host = upstream_host,
         port = upstream_addr.port()
     );
+    assert_eq!(
+        client
+            .stream()
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        rustls::NamedGroup::X25519MLKEM768,
+    );
     client.send(request.as_bytes()).await?;
 
     let mut response_bytes = Vec::new();

@@ -831,7 +831,6 @@ impl AuthorizationClientConfig {
     }
 
     fn build(&self, identity_pem: &[u8]) -> Result<reqwest::Client> {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let identity = reqwest::Identity::from_pem(identity_pem)
             .context("failed to parse authorization-service client identity")?;
         reqwest::Client::builder()

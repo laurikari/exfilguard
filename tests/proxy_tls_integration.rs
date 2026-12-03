@@ -58,6 +58,15 @@ async fn tls_proxy_forwards_http_and_connect_payloads() -> Result<()> {
         client.get_ref().1.alpn_protocol(),
         Some(b"http/1.1".as_slice())
     );
+    assert_eq!(
+        client
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+        rustls::NamedGroup::X25519MLKEM768,
+    );
     client
         .write_all(
             format!(

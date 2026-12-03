@@ -563,6 +563,25 @@ When that cap is enabled, a request whose declared `Content-Length` already
 exceeds it is rejected before ExfilGuard opens an upstream request. Bodies
 without a declared length are still streamed and enforced incrementally.
 
+## Prefer hybrid post-quantum TLS key exchange
+
+ExfilGuard uses rustls's AWS-LC provider with post-quantum preference enabled
+for TLS. Upstream HTTP/1.1 and HTTP/2 connections offer `X25519MLKEM768` first,
+combining X25519 with ML-KEM-768. The inspected client connection, HTTPS proxy
+listener, and TLS metrics listener also support this hybrid. Vault and
+authorization-service HTTPS use the same provider through reqwest; no component
+installs a classical-only process-wide provider.
+
+This is opportunistic key exchange, not a requirement that every peer support
+PQC: classical groups and TLS 1.2 remain available for interoperability. The
+larger hybrid handshake is accepted to protect connections to capable peers
+against harvest-now-decrypt-later attacks. TLS inspection negotiates each leg
+independently, so both peers need hybrid support to protect both legs. Raw
+CONNECT tunnels leave TLS negotiation to the client and origin.
+
+Certificate signatures and CA issuance remain classical. Hybrid key exchange
+does not provide post-quantum authentication or replace certificate validation.
+
 ## Real trust store for outbound TLS
 
 If the system trust store is empty, startup fails.

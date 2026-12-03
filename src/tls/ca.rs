@@ -17,7 +17,7 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SerialNumber,
 };
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
 use time::{Duration, OffsetDateTime};
@@ -362,7 +362,7 @@ impl CertificateAuthority {
             .map(|bytes| CertificateDer::from(bytes.clone()))
             .collect();
 
-        let provider = ring::default_provider();
+        let provider = aws_lc_rs::default_provider();
         let certified_key = CertifiedKey::from_der(cert_chain_for_rustls, key_der, &provider)
             .map_err(|err| anyhow!("failed to build certified key: {err}"))?;
 

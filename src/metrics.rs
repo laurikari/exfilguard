@@ -12,7 +12,7 @@ use prometheus::{
 };
 use rustls::{
     ServerConfig,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use tokio::{
@@ -1198,7 +1198,7 @@ fn build_tls_acceptor(
 ) -> Result<tokio_rustls::TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let builder = ServerConfig::builder_with_provider(provider.into());
     let builder = builder.with_safe_default_protocol_versions()?;
     let mut config = builder
@@ -1466,7 +1466,7 @@ mod tests {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
         let cert_der = cert.cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
-        let provider = ring::default_provider();
+        let provider = aws_lc_rs::default_provider();
         let builder = ServerConfig::builder_with_provider(provider.into());
         let builder = builder.with_safe_default_protocol_versions()?;
         let config = builder

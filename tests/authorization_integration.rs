@@ -26,7 +26,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{RootCertStore, ServerConfig, crypto::ring};
+use rustls::{RootCertStore, ServerConfig, crypto::aws_lc_rs};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -1864,7 +1864,7 @@ fn make_service_tls(temp: &TempDir) -> Result<ServiceTls> {
 
     let mut client_roots = RootCertStore::empty();
     client_roots.add(CertificateDer::from(ca_cert.der().to_vec()))?;
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let verifier = WebPkiClientVerifier::builder_with_provider(
         Arc::new(client_roots),
         Arc::new(provider.clone()),

@@ -2,7 +2,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow};
-use rustls::{crypto::ring, pki_types::ServerName, server::ServerConfig, sign::SingleCertAndKey};
+use rustls::{
+    crypto::aws_lc_rs, pki_types::ServerName, server::ServerConfig, sign::SingleCertAndKey,
+};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -126,7 +128,7 @@ async fn build_server_config(
     supports_h2: bool,
 ) -> Result<Arc<ServerConfig>> {
     let certified = app.tls.issuer.issue(&[host]).await?;
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let builder = ServerConfig::builder_with_provider(provider.into());
     let builder = builder.with_safe_default_protocol_versions()?;
     let resolver = SingleCertAndKey::from(certified.clone());

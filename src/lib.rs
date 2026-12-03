@@ -14,7 +14,7 @@ pub mod util;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use rustls::crypto::ring;
+use rustls::crypto::aws_lc_rs;
 use rustls::{RootCertStore, client::ClientConfig};
 use rustls_native_certs as native_certs;
 use tokio::sync::watch;
@@ -147,7 +147,7 @@ struct StartupPreflight {
 fn build_startup_preflight(settings: &Settings) -> Result<StartupPreflight> {
     Ok(StartupPreflight {
         policy_snapshot: build_runtime_policy_snapshot(settings)?,
-        tls_client_configs: build_tls_client_configs(settings)?,
+        tls_client_configs: build_tls_client_configs(load_native_root_store()?)?,
     })
 }
 
@@ -248,11 +248,7 @@ struct TlsClientConfigs {
     http2: Arc<ClientConfig>,
 }
 
-fn build_tls_client_configs(_settings: &Settings) -> Result<TlsClientConfigs> {
-    let provider = ring::default_provider();
-    let builder = ClientConfig::builder_with_provider(provider.into());
-    let builder = builder.with_safe_default_protocol_versions()?;
-
+fn load_native_root_store() -> Result<RootCertStore> {
     let mut root_store = RootCertStore::empty();
     let mut anchors_loaded = 0usize;
 
@@ -276,6 +272,13 @@ fn build_tls_client_configs(_settings: &Settings) -> Result<TlsClientConfigs> {
         "no trust anchors available; install system certificates or provide a custom trust store"
     );
 
+    Ok(root_store)
+}
+
+fn build_tls_client_configs(root_store: RootCertStore) -> Result<TlsClientConfigs> {
+    let provider = aws_lc_rs::default_provider();
+    let builder = ClientConfig::builder_with_provider(provider.into());
+    let builder = builder.with_safe_default_protocol_versions()?;
     let builder = builder.with_root_certificates(Arc::new(root_store));
     let mut http1 = builder.with_no_client_auth();
     http1.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -357,6 +360,100 @@ fn spawn_runtime_policy_reload_task(
     tracing::info!("SIGHUP runtime policy reload is not supported on this platform");
 }
 pub mod io_util;
+
+#[cfg(test)]
+mod upstream_tls_tests {
+    use super::*;
+    use rustls::{
+        HandshakeKind, NamedGroup, ServerConfig, SupportedProtocolVersion,
+        crypto::{SupportedKxGroup, aws_lc_rs},
+        pki_types::{PrivateKeyDer, ServerName},
+        version::{TLS12, TLS13},
+    };
+    use tokio::time::timeout;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    async fn assert_negotiated_group(
+        groups: &[&'static dyn SupportedKxGroup],
+        version: &'static SupportedProtocolVersion,
+        expected: NamedGroup,
+    ) -> Result<()> {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.cert.der().clone())?;
+        // Exercise the same HTTP/1 and HTTP/2 configurations used at startup.
+        let clients = build_tls_client_configs(roots)?;
+        for (client, alpn) in [
+            (clients.http1, b"http/1.1".as_slice()),
+            (clients.http2, b"h2"),
+        ] {
+            let mut provider = aws_lc_rs::default_provider();
+            provider.kx_groups = groups.to_vec();
+            let key = PrivateKeyDer::try_from(certificate.signing_key.serialize_der())
+                .map_err(anyhow::Error::msg)?;
+            let mut server = ServerConfig::builder_with_provider(provider.into())
+                .with_protocol_versions(&[version])?
+                .with_no_client_auth()
+                .with_single_cert(vec![certificate.cert.der().clone()], key)?;
+            server.alpn_protocols = vec![alpn.to_vec()];
+            let acceptor = TlsAcceptor::from(Arc::new(server));
+            let connector = TlsConnector::from(client);
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (client, server) = timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    connector.connect(ServerName::try_from("localhost").unwrap(), client_io),
+                    acceptor.accept(server_io),
+                )
+            })
+            .await??;
+            let client = client.get_ref().1;
+            let server = server.get_ref().1;
+            assert_eq!(
+                client.negotiated_key_exchange_group().unwrap().name(),
+                expected
+            );
+            assert_eq!(
+                server.negotiated_key_exchange_group().unwrap().name(),
+                expected
+            );
+            assert_eq!(client.protocol_version(), Some(version.version));
+            assert_eq!(client.alpn_protocol(), Some(alpn));
+            // PQ-capable peers should use the first ClientHello without a retry.
+            assert_eq!(client.handshake_kind(), Some(HandshakeKind::Full));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prefers_hybrid_post_quantum_key_exchange() -> Result<()> {
+        assert_negotiated_group(
+            aws_lc_rs::DEFAULT_KX_GROUPS,
+            &TLS13,
+            NamedGroup::X25519MLKEM768,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn supports_hybrid_only_upstream() -> Result<()> {
+        assert_negotiated_group(
+            &[aws_lc_rs::kx_group::X25519MLKEM768],
+            &TLS13,
+            NamedGroup::X25519MLKEM768,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_classical_tls13() -> Result<()> {
+        assert_negotiated_group(&[aws_lc_rs::kx_group::X25519], &TLS13, NamedGroup::X25519).await
+    }
+
+    #[tokio::test]
+    async fn supports_classical_tls12() -> Result<()> {
+        assert_negotiated_group(&[aws_lc_rs::kx_group::X25519], &TLS12, NamedGroup::X25519).await
+    }
+}
 
 #[cfg(test)]
 mod startup_tests {

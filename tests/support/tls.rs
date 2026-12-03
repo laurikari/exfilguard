@@ -5,7 +5,7 @@ use anyhow::Result;
 use rustls::{
     RootCertStore,
     client::ClientConfig,
-    crypto::ring,
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 
@@ -35,7 +35,7 @@ pub fn build_client_tls_with_protocols(
     root_store: RootCertStore,
     protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<ClientConfig>> {
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let builder = ClientConfig::builder_with_provider(provider.into());
     let builder = builder.with_safe_default_protocol_versions()?;
     let builder = builder.with_root_certificates(Arc::new(root_store));
@@ -64,7 +64,7 @@ pub fn build_upstream_tls_config_with_alpn(
     protocols: Vec<Vec<u8>>,
 ) -> Result<Arc<rustls::ServerConfig>> {
     let minted = ca.mint_leaf(&[host], StdDuration::from_secs(3600))?;
-    let provider = ring::default_provider();
+    let provider = aws_lc_rs::default_provider();
     let builder = rustls::ServerConfig::builder_with_provider(provider.into());
     let builder = builder.with_safe_default_protocol_versions()?;
     let builder = builder.with_no_client_auth();
