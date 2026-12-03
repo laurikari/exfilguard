@@ -565,22 +565,29 @@ without a declared length are still streamed and enforced incrementally.
 
 ## Prefer hybrid post-quantum TLS key exchange
 
-ExfilGuard uses rustls's AWS-LC provider with post-quantum preference enabled
-for TLS. Upstream HTTP/1.1 and HTTP/2 connections offer `X25519MLKEM768` first,
-combining X25519 with ML-KEM-768. The inspected client connection, HTTPS proxy
-listener, and TLS metrics listener also support this hybrid. Vault and
-authorization-service HTTPS use the same provider through reqwest; no component
-installs a classical-only process-wide provider.
+For proxied HTTP/1.1 and HTTP/2 traffic, ExfilGuard prefers post-quantum key
+exchange to protect recorded HTTPS traffic against future decryption. Its
+first TLS 1.3 ClientHello sends a single `X25519MLKEM768` key share and lists
+`SecP256r1MLKEM768`, `MLKEM1024`, and `MLKEM768` ahead of classical groups.
+An origin that prefers an available share would otherwise be able to select
+plain X25519 immediately, even when both peers support another PQ group.
+The origin chooses the group and can request any other advertised share with
+a HelloRetryRequest. This costs one extra round trip for classical-only TLS 1.3
+origins. TLS 1.2 uses its usual handshake.
 
-This is opportunistic key exchange, not a requirement that every peer support
-PQC: classical groups and TLS 1.2 remain available for interoperability. The
-larger hybrid handshake is accepted to protect connections to capable peers
-against harvest-now-decrypt-later attacks. TLS inspection negotiates each leg
-independently, so both peers need hybrid support to protect both legs. Raw
-CONNECT tunnels leave TLS negotiation to the client and origin.
+ExfilGuard caches upstream TLS sessions but discards key-exchange hints.
+Rustls indexes those hints by server name, so a classical handshake with one
+backend or port could suppress the initial hybrid share for another.
 
-Certificate signatures and CA issuance remain classical. Hybrid key exchange
-does not provide post-quantum authentication or replace certificate validation.
+The client-facing side of inspection, HTTPS proxy listener, and TLS metrics
+listener support `X25519MLKEM768` through the AWS-LC provider. Vault and
+authorization-service HTTPS use reqwest's AWS-LC defaults. Inspection negotiates
+each leg independently. Raw CONNECT tunnels leave TLS negotiation to the client
+and origin.
+
+ExfilGuard uses classical signatures for its generated inspection certificates.
+The upstream verifier also accepts ML-DSA certificate signatures under its
+configured trust roots.
 
 ## Real trust store for outbound TLS
 

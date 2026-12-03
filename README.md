@@ -165,11 +165,14 @@ ranges with IP-only and lease-token clients. See
 ExfilGuard enforces an outbound allow list and logs allowed and blocked requests.
 Timeouts close slow or stalled connections.
 
-TLS prefers hybrid post-quantum key exchange (`X25519MLKEM768`) with capable
-peers, including upstream HTTPS and the client-facing side of TLS inspection.
-Classical key exchange and TLS 1.2 remain available for older peers. Certificate
-signatures remain classical. In tunnel mode, the client and origin negotiate
-TLS directly. See [TLS key exchange](docs/design-decisions.md#prefer-hybrid-post-quantum-tls-key-exchange).
+For inspected HTTPS, ExfilGuard sends an `X25519MLKEM768` key share on every
+upstream TLS 1.3 connection. It also offers the P-256 hybrid and standalone
+ML-KEM-1024 and ML-KEM-768 ahead of classical groups. The client-facing TLS
+connection also supports `X25519MLKEM768`.
+Older peers can use classical key exchange or TLS 1.2. ExfilGuard uses classical
+signatures for the certificates it generates for inspection. In tunnel mode,
+the client and origin negotiate TLS directly. See
+[TLS key exchange](docs/design-decisions.md#prefer-hybrid-post-quantum-tls-key-exchange).
 
 ### Scope
 
