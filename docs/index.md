@@ -43,6 +43,13 @@ Trace outbound requests to a configured client and see which were allowed or
 denied. Use the logs to investigate unexpected destinations and review whether
 services still need the access they have.
 
+### Post-Quantum TLS for Legacy Applications
+
+ExfilGuard can use post-quantum TLS when it connects to an internet service
+that supports it, even if your application only supports classical TLS. This
+helps keep traffic recorded between ExfilGuard and the service today from
+being decrypted later.
+
 ---
 
 ## Key Features
