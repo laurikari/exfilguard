@@ -1,0 +1,33 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Origin: ExfilGuard
+Label: ExfilGuard
+Suite: stable
+Codename: stable
+Architectures: amd64 arm64
+Components: main
+Description: ExfilGuard APT repository
+Date: Fri, 04 Dec 2026 12:05:36 +0000
+MD5Sum:
+ 15586644efa5a44b8b11c9457c55e808 1232 Packages
+ 9beef8d92e088d30bcebbe47d6253f0f 545 Packages.gz
+SHA256:
+ db618c5e063d024c3e7495d433d0561bb4e78be47cbf5d6db74d1b129ff4f152 1232 Packages
+ 36fc20fea6d3913b39c875c1f3a1e403ff0d8693620a8287015e3559571cf5b6 545 Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEyJFWZ7YnOfoL4nUHN+p1Ine1luAFAmsSrJEACgkQN+p1Ine1
+luAHvBAAnRpgiikNTZOlTkaQe6XWGUkwIs9KF4xH2OqYZ5BzUen/FxY2+yi2KmFO
+AIPInkv+DgHhInkWZAvgCujDyyv9Yj2muACoVNFT9oObQbDwsYI2gQaIP14xzSKd
+dIzSZYds05SG9FxP30u9lT6z+uzMAE4ROTb6pRbuZRl3fOAsT/+Z8JXyVRrEZGWf
+plnBpweEsljOc/h8A3DPAcV1z1Vo4Kfeu3M35J5gSrj8ktvC2qruAdnjdp4dxr2H
+Z1P63q8GmNZ09SBvBPjI/MtGmGtk3nw3hspme74/NrbSJkgUs2KCfaXE6TKibB6O
+od5VyGwzt6XKTHBS7HttlzI1r4r8Qe9Xxcri1p4y9prnRHh3bRHpqYPp++/ApVrO
+2tuGK1Qz1hiq2+6HCi5h9mGoCr8pvoEpGObFjYWS9r7KRpOjoCC4GWBW2De2LXbr
+2pfft8Ng83sOWz9IB84JG9WZGbormCnJ8rKQ9kQT0l9E2TopGtARb3YV5qLS58kP
+HR+kHARHb5atG88v6fVyYLOxCFZrJoO+ql9QiezoCHRDHH+Mb0ANkU1nr3CYVGRo
+Lh28k5+HMLLqJswvOu9c0Drr1njfTT3HgatOVcoR/iPo93JE0+yx75pPXl0hORCB
+9+mm94buMH0paDwgX5qKGJCAvUm6KtfcSlV0n+MbLZoBfaZ9XB8=
+=21oc
+-----END PGP SIGNATURE-----

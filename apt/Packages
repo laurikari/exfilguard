@@ -1,0 +1,36 @@
+Package: exfilguard
+Version: 0.13.0-1
+Architecture: arm64
+Maintainer: Ville Laurikari <ville@laurikari.net>
+Installed-Size: 15780
+Depends: ca-certificates, systemd
+Filename: ./exfilguard_0.13.0-1_arm64.deb
+Size: 4157944
+MD5sum: a8c9c773da4512d6444af716696b88e0
+SHA1: e410a7cc85d7f9805dbeea24f83b08b2c64ea2eb
+SHA256: 4d8569b25bfa6cdd6bd339082b3d81beda346143ad2a6b72fa956e1670392931
+Section: net
+Priority: optional
+Description: Rust egress proxy that enforces outbound network policies with TLS interception
+ support.
+ ExfilGuard is a Rust egress proxy that enforces outbound policies with TLS
+ interception support.
+
+Package: exfilguard
+Version: 0.13.0-1
+Architecture: amd64
+Maintainer: Ville Laurikari <ville@laurikari.net>
+Installed-Size: 18524
+Depends: ca-certificates, systemd
+Filename: ./exfilguard_0.13.0-1_amd64.deb
+Size: 4689200
+MD5sum: 440f542329a54107bab900f772f15fef
+SHA1: 8d2a4d87adb01e29b2fd131dfd4286e5542df922
+SHA256: 178a059a30b4d55698d4011c6243ab1e3ce10952073c908360523f86a52c3582
+Section: net
+Priority: optional
+Description: Rust egress proxy that enforces outbound network policies with TLS interception
+ support.
+ ExfilGuard is a Rust egress proxy that enforces outbound policies with TLS
+ interception support.
+
