@@ -258,6 +258,7 @@ impl ParsedRequest {
             .method(self.method.as_str())
             .scheme(scheme_name(self.scheme))
             .host(self.host.clone())
+            .authority(self.authority_host())
             .path(path)
     }
 
