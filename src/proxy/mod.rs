@@ -11,6 +11,7 @@ pub mod listener;
 pub mod policy_eval;
 pub mod policy_response;
 pub mod request;
+pub(crate) mod request_audit;
 pub mod request_pipeline;
 mod resolver;
 pub mod upstream;
@@ -52,6 +53,7 @@ pub struct AppContext {
     pub tls: Arc<TlsContext>,
     pub cache: Option<Arc<cache::HttpCache>>,
     pub(crate) authorization: Option<Arc<AuthorizationServices>>,
+    pub(crate) request_audit: Option<Arc<request_audit::RequestAudit>>,
     pub(crate) proxy_tls: Option<Arc<crate::tls::proxy::ProxyTls>>,
     pub(crate) password_verifier: Arc<crate::authentication::PasswordVerifier>,
     client_connections: Arc<admission::ClientConnectionLimiter>,
@@ -109,6 +111,10 @@ impl AppContext {
                 &settings.authentication,
             )),
             http2_windows: http2::window::Budget::new(&settings),
+            request_audit: settings
+                .request_audit
+                .as_ref()
+                .map(|config| Arc::new(request_audit::RequestAudit::new(config.clone()))),
             settings,
             policies,
             tls,

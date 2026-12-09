@@ -97,12 +97,32 @@ impl ConnectSession {
 
     pub async fn process_tunnel_allow<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
-        stream: S,
+        mut stream: S,
         prefetched: Vec<u8>,
         allow: AllowDecision,
         log: RequestLogContext<'_>,
         app: &AppContext,
     ) -> Result<()> {
+        if app.request_audit.is_some() {
+            return self
+                .respond_with_builder(
+                    &mut stream,
+                    StatusCode::FORBIDDEN,
+                    None,
+                    b"request auditing requires HTTPS inspection\r\n",
+                    "DENY",
+                    |builder| {
+                        builder
+                            .client(allow.client.as_ref())
+                            .policy(allow.policy.as_ref())
+                            .rule(allow.rule.as_ref())
+                            .request_id(log.request_id())
+                            .effective_mode("tunnel")
+                            .error_reason("request_audit_requires_inspection")
+                    },
+                )
+                .await;
+        }
         let resolve_timeout = app.settings.dns_resolve_timeout();
         let resolved =
             match resolve_connect_target(&self.parsed, resolve_timeout, app.upstream_resolver())

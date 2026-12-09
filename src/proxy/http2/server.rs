@@ -420,6 +420,7 @@ struct DownstreamRequestCtx {
     cache: Option<Arc<HttpCache>>,
     log_tracker: AllowLogTracker,
     authorization: Option<Arc<crate::authorization::AuthorizationServices>>,
+    request_audit: Option<Arc<crate::proxy::request_audit::RequestAudit>>,
     authorization_token: Option<Arc<crate::authorization::AuthorizationToken>>,
 }
 
@@ -457,6 +458,7 @@ impl DownstreamRequestCtx {
             cache: app.cache.clone(),
             log_tracker: AllowLogTracker::new(request_base, start),
             authorization: app.authorization.clone(),
+            request_audit: app.request_audit.clone(),
             authorization_token,
         }
     }
@@ -607,6 +609,7 @@ impl Http2RequestHandler {
                 | ForwardErrorKind::InvalidRequestBody(_)
                 | ForwardErrorKind::BodyTooLarge(_)
                 | ForwardErrorKind::CredentialPreparationFailed
+                | ForwardErrorKind::AuditUnavailable
                 | ForwardErrorKind::CredentialRequestRejected(_)
                 | ForwardErrorKind::PrivateAddress(_)
                 | ForwardErrorKind::RequestTimeout
@@ -838,6 +841,13 @@ impl RequestHandler for Http2RequestHandler {
                     CacheEvaluation::Bypass => ("bypass", None),
                 };
 
+                crate::proxy::request_audit::require(
+                    self.ctx.request_audit.as_deref(),
+                    &self.ctx.meta.parsed,
+                    &decision.client,
+                    &log,
+                )
+                .await?;
                 let success = self.forward_request(&decision, cache_miss).await?;
                 Ok(AllowedRequestResult::Forwarded {
                     success,

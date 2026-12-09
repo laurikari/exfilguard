@@ -436,6 +436,8 @@ pub struct Settings {
     pub policies_dir: Option<PathBuf>,
     #[serde(default)]
     pub authorization: Option<AuthorizationSettings>,
+    #[serde(default)]
+    pub request_audit: Option<RequestAuditSettings>,
     #[serde(default = "SettingsDefaults::log_format")]
     pub log: LogFormat,
     #[serde(default = "SettingsDefaults::leaf_ttl")]
@@ -502,6 +504,13 @@ pub struct Settings {
     pub metrics_tls_cert: Option<PathBuf>,
     #[serde(default)]
     pub metrics_tls_key: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestAuditSettings {
+    pub socket: PathBuf,
+    pub peer_uid: u32,
 }
 
 impl Settings {
@@ -781,6 +790,12 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(audit) = &self.request_audit {
+            ensure!(
+                audit.socket.is_absolute(),
+                "request_audit.socket must be an absolute path"
+            );
+        }
         ensure!(
             self.authentication.max_pending_connections > 0
                 && self.authentication.max_concurrent_verifications > 0,
@@ -1748,6 +1763,7 @@ policies = "policies.toml"
             clients_dir: None,
             policies_dir: None,
             authorization: None,
+            request_audit: None,
             log: LogFormat::Text,
             leaf_ttl: 3600,
             leaf_cache_capacity: 4096,
@@ -1824,6 +1840,7 @@ policies = "policies.toml"
             clients_dir: None,
             policies_dir: None,
             authorization: None,
+            request_audit: None,
             log: LogFormat::Text,
             leaf_ttl: 3600,
             leaf_cache_capacity: 4096,
@@ -1889,6 +1906,7 @@ policies = "policies.toml"
             clients_dir: None,
             policies_dir: None,
             authorization: None,
+            request_audit: None,
             log: LogFormat::Text,
             leaf_ttl: 3600,
             leaf_cache_capacity: 4096,
@@ -1947,6 +1965,7 @@ policies = "policies.toml"
             clients_dir: None,
             policies_dir: None,
             authorization: None,
+            request_audit: None,
             log: LogFormat::Text,
             leaf_ttl: 3600,
             leaf_cache_capacity: 4096,

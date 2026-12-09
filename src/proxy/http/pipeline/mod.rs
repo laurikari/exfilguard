@@ -103,6 +103,7 @@ name = "allow"
             policies: policies_path.clone(),
             policies_dir: None,
             authorization: None,
+            request_audit: None,
             log: LogFormat::Text,
             leaf_ttl: 3600,
             leaf_cache_capacity: 4,

@@ -60,6 +60,14 @@ pub fn forward_error_spec(kind: &ForwardErrorKind<'_>) -> ForwardErrorSpec {
             extra_client_bytes: 0,
             log_reason: "credential_preparation_failed",
         },
+        ForwardErrorKind::AuditUnavailable => ForwardErrorSpec {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            decision: "ERROR",
+            log_reason: "request_audit_unavailable",
+            body_http1: b"request audit unavailable\r\n",
+            body_http2: "request audit unavailable",
+            extra_client_bytes: 0,
+        },
         ForwardErrorKind::CredentialRequestRejected(rejected) => ForwardErrorSpec {
             status: rejected.status,
             body_http1: if rejected.status == StatusCode::EXPECTATION_FAILED {
