@@ -742,6 +742,12 @@ request format.
 | `log` | String | `"json"` | Log format: `"json"` or `"text"` |
 | `log_queries` | Boolean | false | Whether to log each request query |
 
+Parsed HTTP access records include `authority`, the value used for the upstream
+`Host` or `:authority`, including any explicit port. The `host` field remains
+the normalized hostname without a port. Use `scheme`, `authority`, and `path`
+for URL attribution. With `log_queries = true`, `path` includes the verbatim
+query suffix, including a trailing `?` for an empty query.
+
 Text log fields escape control characters, including terminal escapes, embedded
 newlines, and Unicode bidirectional controls. Ordinary Unicode text is preserved.
 JSON logs use JSON escaping; display handling belongs to the JSON log viewer.
