@@ -21,6 +21,7 @@ fn rule(url: Option<&str>, present: Option<bool>) -> Rule {
         url_pattern: url.map(|url| parse_url_pattern(url).unwrap()),
         query_present: present,
         https_mode: HttpsMode::Inspect,
+        allow_websocket: false,
         cache: None,
     }
 }

@@ -126,6 +126,19 @@ impl PolicySnapshot {
         }
     }
 
+    pub(crate) fn has_websocket_rule(&self, addr: IpAddr, name: Option<&str>) -> bool {
+        self.request_client(addr, name)
+            .filter(|client| client.authorization_service.is_none())
+            .is_some_and(|client| {
+                client.policies.iter().any(|&index| {
+                    self.compiled.policies[index]
+                        .rules
+                        .iter()
+                        .any(|rule| rule.allow_websocket)
+                })
+            })
+    }
+
     pub fn evaluate_request(
         &self,
         addr: IpAddr,
@@ -327,6 +340,7 @@ fn make_decision(
             policy: policy.name.clone(),
             rule: rule.id.clone(),
             https_mode: rule.https_mode,
+            allow_websocket: rule.allow_websocket,
             cache: rule.cache.clone(),
         },
         RuleAction::Deny {
@@ -390,6 +404,7 @@ mod tests {
                         original: Arc::<str>::from("https://*.example.com/api/**"),
                     }),
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -412,6 +427,7 @@ mod tests {
                     methods: MethodMatch::Any,
                     url_pattern: None,
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -657,6 +673,7 @@ mod tests {
                         original: Arc::<str>::from("https://example.com/privacy-policy/"),
                     }),
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -719,6 +736,7 @@ mod tests {
                             original: Arc::<str>::from("https://*.example.com/**"),
                         }),
                         https_mode: HttpsMode::Inspect,
+                        allow_websocket: false,
                         cache: None,
                     },
                     Rule {
@@ -728,6 +746,7 @@ mod tests {
                         methods: MethodMatch::Any,
                         url_pattern: None,
                         https_mode: HttpsMode::Inspect,
+                        allow_websocket: false,
                         cache: None,
                     },
                 ]
@@ -790,6 +809,7 @@ mod tests {
                         original: Arc::<str>::from("https://example.com/**"),
                     }),
                     https_mode: HttpsMode::Tunnel,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -981,6 +1001,7 @@ mod tests {
                         original: Arc::<str>::from("https://api.example.com:443/v1/**"),
                     }),
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -1036,6 +1057,7 @@ mod tests {
                         original: Arc::<str>::from("https://[2001:db8::10]:443/"),
                     }),
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),

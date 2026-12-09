@@ -92,7 +92,8 @@ pub(crate) struct Http1HeaderAccumulator {
     sanitizer: RequestHeaderSanitizer,
     headers: Vec<Http1HeaderLine>,
     proxy_authorizations: Vec<Zeroizing<Vec<u8>>>,
-    upgrade_present: bool,
+    upgrade: Option<bool>,
+    websocket_connection: bool,
 }
 
 impl Http1HeaderAccumulator {
@@ -101,7 +102,8 @@ impl Http1HeaderAccumulator {
             sanitizer: RequestHeaderSanitizer::new(max_bytes),
             headers: Vec::new(),
             proxy_authorizations: Vec::new(),
-            upgrade_present: false,
+            upgrade: None,
+            websocket_connection: false,
         }
     }
 
@@ -113,7 +115,10 @@ impl Http1HeaderAccumulator {
         };
         let action = self.sanitizer.record(name, value, line_len)?;
         if name.eq_ignore_ascii_case("upgrade") {
-            self.upgrade_present = true;
+            self.upgrade = Some(self.upgrade.is_none() && value.eq_ignore_ascii_case("websocket"));
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            self.websocket_connection = websocket_connection(value);
         }
         if name.eq_ignore_ascii_case("proxy-authorization") {
             self.proxy_authorizations
@@ -194,8 +199,27 @@ impl Http1HeaderAccumulator {
     }
 
     pub fn requests_upgrade(&self) -> bool {
-        self.upgrade_present || self.has_connection_token("upgrade")
+        self.upgrade.is_some() || self.has_connection_token("upgrade")
     }
+
+    pub fn is_websocket_upgrade(&self) -> bool {
+        self.upgrade == Some(true) && self.websocket_connection
+    }
+}
+
+pub(crate) fn websocket_connection(value: &str) -> bool {
+    let mut upgrade = false;
+    for token in value
+        .split(',')
+        .map(|token| token.trim_matches([' ', '\t']))
+    {
+        if token.eq_ignore_ascii_case("upgrade") && !upgrade {
+            upgrade = true;
+        } else if !token.eq_ignore_ascii_case("keep-alive") {
+            return false;
+        }
+    }
+    upgrade
 }
 
 pub(super) fn header_lines_to_map<'a, I>(headers: I) -> HeaderMap

@@ -437,12 +437,14 @@ fn into_decision(result: EvaluationResult) -> PolicyOutcomeInternal {
             policy,
             rule,
             https_mode,
+            allow_websocket,
             cache,
         } => PolicyOutcomeInternal::Allow(AllowDecision {
             client,
             policy,
             rule,
             https_mode,
+            allow_websocket,
             cache,
             authorization: None,
         }),
@@ -609,6 +611,7 @@ pub struct AllowDecision {
     pub policy: Arc<str>,
     pub rule: Arc<str>,
     pub https_mode: crate::config::HttpsMode,
+    pub allow_websocket: bool,
     pub cache: Option<CompiledCacheConfig>,
     pub(crate) authorization: Option<DelegatedAuthorization>,
 }
@@ -654,6 +657,7 @@ mod tests {
                         original: Arc::<str>::from("https://example.com/api/**"),
                     }),
                     https_mode: HttpsMode::Inspect,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),
@@ -690,6 +694,7 @@ mod tests {
                         crate::config::parse_url_pattern("https://example.com:443/**").unwrap(),
                     ),
                     https_mode: HttpsMode::Tunnel,
+                    allow_websocket: false,
                     cache: None,
                 }]
                 .into_boxed_slice(),

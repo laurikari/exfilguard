@@ -180,6 +180,19 @@ pub(crate) fn validate_policy_rules(policy: &Policy) -> Result<()> {
 
     let mut seen_non_connect_rule = false;
     for (idx, rule) in policy.rules.iter().enumerate() {
+        if rule.allow_websocket {
+            ensure!(
+                matches!(rule.action, RuleAction::Allow)
+                    && rule.https_mode == HttpsMode::Inspect
+                    && matches!(&rule.methods, MethodMatch::List(methods) if methods == &[Method::GET])
+                    && rule
+                        .url_pattern
+                        .as_ref()
+                        .is_some_and(|url| url.scheme == Scheme::Https),
+                "policy '{}' rule {idx}: allow_websocket requires an HTTPS inspection ALLOW restricted to GET",
+                policy.name
+            );
+        }
         let has_connect = methods_include_connect(&rule.methods);
         let is_connect_only = methods_connect_only(&rule.methods);
         if has_connect && !is_connect_only {
@@ -594,6 +607,7 @@ mod tests {
             methods,
             url_pattern,
             https_mode,
+            allow_websocket: false,
             cache: None,
         }
     }
@@ -615,6 +629,7 @@ mod tests {
                         methods: MethodMatch::Any,
                         url_pattern: None,
                         https_mode: HttpsMode::Inspect,
+                        allow_websocket: false,
                         cache: None,
                     }]
                     .into_boxed_slice(),
@@ -824,6 +839,7 @@ mod tests {
                         methods: MethodMatch::Any,
                         url_pattern: None,
                         https_mode: HttpsMode::Inspect,
+                        allow_websocket: false,
                         cache: None,
                     }]
                     .into_boxed_slice(),

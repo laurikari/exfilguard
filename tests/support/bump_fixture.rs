@@ -54,6 +54,7 @@ pub enum UpstreamMode {
     Http1Keepalive,
     Http1Inspect,
     Http1Redirect,
+    Http1WebSocket,
     Http1NoContent,
     Http2,
     Http2CacheInspect,
@@ -332,6 +333,7 @@ impl BumpedTlsFixture {
             UpstreamMode::Http1Keepalive
             | UpstreamMode::Http1Inspect
             | UpstreamMode::Http1NoContent
+            | UpstreamMode::Http1WebSocket
             | UpstreamMode::Http1Redirect => build_upstream_tls_config(&ca, upstream_host)?,
             UpstreamMode::Http2
             | UpstreamMode::Http2CacheInspect
@@ -393,6 +395,9 @@ impl BumpedTlsFixture {
                                     }
                                     UpstreamMode::Http1NoContent => {
                                         serve_tls_http1_no_content(stream, acceptor, request_counter).await
+                                    }
+                                    UpstreamMode::Http1WebSocket => {
+                                        serve_tls_websocket(stream, acceptor, request_counter).await
                                     }
                                     UpstreamMode::Http2 => {
                                         serve_tls_h2(stream, acceptor, peer).await
@@ -535,6 +540,14 @@ impl BumpedTlsFixture {
         self.upstream_addr
     }
 
+    pub fn reload_policy(&self, name: &str, policy: PolicySpec) -> Result<()> {
+        let (clients, policies) = TestConfigBuilder::new()
+            .default_client(&[name])
+            .policy(policy.bind_host_port(&self.upstream_host, self.upstream_addr.port()))
+            .render();
+        self.harness.reload(&clients, &policies)
+    }
+
     pub fn proxy_addr(&self) -> SocketAddr {
         self.harness.addr
     }
@@ -646,6 +659,45 @@ async fn serve_tls_keepalive(
     tls.shutdown()
         .await
         .context("failed to shutdown TLS upstream stream")?;
+    Ok(())
+}
+
+async fn serve_tls_websocket(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    request_count: Arc<AtomicUsize>,
+) -> Result<()> {
+    let mut tls = acceptor.accept(stream).await?;
+    let request = read_until_double_crlf(&mut tls).await?;
+    if request.is_empty() {
+        return Ok(());
+    }
+    request_count.fetch_add(1, Ordering::SeqCst);
+    let headers = request.to_ascii_lowercase();
+    assert!(headers.contains("\r\nconnection: upgrade\r\n"));
+    assert!(headers.contains("\r\nupgrade: websocket\r\n"));
+    assert!(request.contains("\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+    assert!(!headers.contains("\r\nsec-websocket-extensions:"));
+    let accept = if request.starts_with("GET /bad-accept ") {
+        "invalid"
+    } else {
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    };
+    let mut response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    )
+    .into_bytes();
+    response.extend_from_slice(b"\x81\x02hi");
+    tls.write_all(&response).await?;
+    tls.flush().await?;
+    if accept != "invalid" {
+        let mut ping = [0; 7];
+        tls.read_exact(&mut ping).await?;
+        assert_eq!(ping, [0x89, 0x81, 1, 2, 3, 4, b'x' ^ 1]);
+        tls.write_all(b"\x8a\x01x").await?;
+        tls.flush().await?;
+        assert_eq!(tls.read(&mut [0]).await.unwrap_or_default(), 0);
+    }
     Ok(())
 }
 

@@ -287,6 +287,7 @@ mod tests {
             policy: Arc::<str>::from("policy"),
             rule: Arc::<str>::from("rule"),
             https_mode: crate::config::HttpsMode::Inspect,
+            allow_websocket: false,
             cache: None,
             authorization: None,
         }

@@ -169,7 +169,7 @@ where
     Ok(established.len() as u64)
 }
 
-async fn relay_with_idle_timeout<C, U>(
+pub(in crate::proxy) async fn relay_with_idle_timeout<C, U>(
     client_stream: &mut C,
     upstream_stream: &mut U,
     idle_timeout: Duration,

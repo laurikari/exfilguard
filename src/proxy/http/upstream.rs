@@ -62,6 +62,10 @@ impl UpstreamPool {
         Some(conn)
     }
 
+    pub(super) fn discard_idle(&mut self) {
+        self.entries.clear();
+    }
+
     pub(super) fn put(
         &mut self,
         key: UpstreamKey,

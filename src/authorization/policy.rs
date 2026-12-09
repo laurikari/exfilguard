@@ -216,6 +216,7 @@ pub(crate) fn make_dynamic_rule(
         url_pattern,
         query_present,
         https_mode: HttpsMode::Inspect,
+        allow_websocket: false,
         cache: None,
     }
 }

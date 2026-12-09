@@ -127,6 +127,7 @@ Rules run in order. The first matching rule decides the action.
 | `url_pattern` | String | None | URL pattern to match (see syntax below) |
 | `query_present` | Boolean | None | Require a query component (`true`) or its absence (`false`); omission imposes no presence constraint |
 | `https_mode` | String | `"inspect"` | HTTPS handling mode: `"inspect"` or `"tunnel"` |
+| `allow_websocket` | Boolean | `false` | Allow an HTTP/1.1 WebSocket handshake on a matching HTTPS inspection `GET` rule |
 | `cache` | Table | None | Cache configuration (see below) |
 | `status` | u16 | Required for DENY | Final error status from 400 through 599 |
 | `reason` | String | None | HTTP/1 reason phrase (DENY only; ignored by HTTP/2) |
@@ -380,6 +381,35 @@ This only selects the refusal response; it does not change which connections
 preflight permits. The access log identifies the supplying policy and rule with
 `effective_mode="bump"` and `transport="tls_bump_preflight"`. Deployments using a
 custom catch-all DENY status should expect that status on refused CONNECTs too.
+
+### WebSocket handshakes inside inspected TLS
+
+Set `allow_websocket = true` on a local HTTPS inspection `ALLOW` rule restricted
+to `methods = ["GET"]`, and set a nonzero `connect_tunnel_max_lifetime` in the
+proxy configuration. With the default lifetime (`0`), upgrades remain
+disabled. The **first matching rule** must opt in.
+
+```toml
+[[policy]]
+name = "events"
+  [[policy.rule]]
+  action = "ALLOW"
+  methods = ["GET"]
+  url_pattern = "https://events.example.com/socket"
+  allow_websocket = true
+```
+
+Proxy authentication, CONNECT authority binding, and HTTP policy apply to the
+opening handshake. After validating the origin's `101`, ExfilGuard relays
+WebSocket frames without parsing, policy inspection, or payload logging. These
+connections use the CONNECT idle and maximum lifetime limits and close on
+every successful policy reload, even if the matching rule is unchanged.
+
+The opt-in does not apply to plaintext upgrades, HTTP/2 Extended CONNECT, or
+clients using delegated authorization. Subprotocols offered by the client are
+supported; extensions such as compression are not negotiated. If the origin
+does not return a valid WebSocket handshake, the proxy closes without relaying
+frames.
 
 ### https_mode = "tunnel"
 

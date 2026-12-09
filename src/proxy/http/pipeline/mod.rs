@@ -3,6 +3,7 @@ mod forward;
 mod handler;
 mod parse;
 mod respond;
+mod websocket;
 
 use std::time::Instant;
 
@@ -31,6 +32,8 @@ pub struct RequestContext {
     pub snapshot: crate::policy::matcher::PolicySnapshot,
     pub authorization_token: Option<std::sync::Arc<crate::authorization::AuthorizationToken>>,
     pub client_name: Option<std::sync::Arc<str>>,
+    pub websocket_policy:
+        Option<tokio::sync::watch::Receiver<crate::policy::matcher::PolicySnapshot>>,
 }
 
 impl RequestContext {
@@ -338,6 +341,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             snapshot: app.policies.snapshot(),
             authorization_token: None,
             client_name: None,
+            websocket_policy: None,
         };
 
         let result =
@@ -381,6 +385,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             snapshot: app.policies.snapshot(),
             authorization_token: None,
             client_name: None,
+            websocket_policy: None,
         };
 
         let result =
@@ -423,6 +428,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             snapshot: app.policies.snapshot(),
             authorization_token: None,
             client_name: None,
+            websocket_policy: None,
         };
 
         let result =

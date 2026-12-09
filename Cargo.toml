@@ -8,6 +8,7 @@ license = "Apache-2.0"
 [dependencies]
 anyhow = "1.0"
 argon2 = { version = "0.6.0", features = ["zeroize"] }
+aws-lc-rs = { version = "1.19", default-features = false }
 base64 = "0.23"
 bcrypt = "0.19.3"
 bytes = "1.12"

@@ -170,6 +170,7 @@ pub(crate) fn compile_policy(policy: &Policy) -> Result<CompiledPolicy> {
             url,
             query_present: rule.query_present,
             https_mode: rule.https_mode,
+            allow_websocket: rule.allow_websocket,
             cache,
         });
     }
@@ -281,6 +282,7 @@ mod tests {
                 original: Arc::<str>::from("https://*.example.com/api/**"),
             }),
             https_mode: HttpsMode::Inspect,
+            allow_websocket: false,
             cache: None,
         };
         Policy {
@@ -352,6 +354,7 @@ mod tests {
             methods: MethodMatch::Any,
             url_pattern: None,
             https_mode: HttpsMode::Inspect,
+            allow_websocket: false,
             cache: None,
         };
         let policy = Policy {
@@ -470,6 +473,7 @@ mod tests {
                         methods: MethodMatch::Any,
                         url_pattern: None,
                         https_mode: HttpsMode::Inspect,
+                        allow_websocket: false,
                         cache: None,
                     }]
                     .into_boxed_slice(),

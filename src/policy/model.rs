@@ -154,6 +154,7 @@ pub struct CompiledRule {
     pub url: Option<UrlMatcher>,
     pub query_present: Option<bool>,
     pub https_mode: HttpsMode,
+    pub allow_websocket: bool,
     pub cache: Option<CompiledCacheConfig>,
 }
 

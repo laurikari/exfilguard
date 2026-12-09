@@ -128,7 +128,15 @@ where
                 app,
             )
             .await;
-        let snapshot = app.policies.snapshot();
+        let mut websocket_policy = (binding.is_some()
+            && method == Method::GET
+            && headers.is_websocket_upgrade()
+            && app.settings.connect_tunnel_max_lifetime().is_some())
+        .then(|| app.policies.subscribe());
+        let snapshot = match &mut websocket_policy {
+            Some(policies) => policies.borrow_and_update().clone(),
+            None => app.policies.snapshot(),
+        };
         let authentication = authentication.and_then(|()| {
             if client_session.valid(&snapshot, peer.ip()) {
                 Ok(())
@@ -176,7 +184,10 @@ where
             crate::metrics::record_authentication("success");
         }
         let authorization_token = client_session.authorization_token();
-        if headers.requests_upgrade() {
+        if headers.requests_upgrade()
+            && (websocket_policy.is_none()
+                || !snapshot.has_websocket_rule(peer.ip(), client_session.client_name().as_deref()))
+        {
             let scheme = if method == Method::CONNECT {
                 Scheme::Https
             } else {
@@ -243,6 +254,7 @@ where
             snapshot,
             authorization_token,
             client_name: client_session.client_name(),
+            websocket_policy,
         };
 
         match handle_non_connect(
