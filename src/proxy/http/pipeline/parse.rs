@@ -181,6 +181,9 @@ where
     if let Some(flow_context) = flow_context {
         parsed.set_flow_context(flow_context.clone());
     }
+    if headers.requests_upgrade() {
+        parsed.scheme = crate::config::Scheme::Wss;
+    }
     parsed.client_name = client_name;
     let policy_authorization_token = authorization_token.clone();
     let log_tracker = AllowLogTracker::new(total_request_bytes, start);
@@ -198,6 +201,7 @@ where
         response_body_timeout,
         request_deadline,
         response_progress: Default::default(),
+        snapshot: &snapshot,
         parsed: &parsed,
         expect_continue,
     };

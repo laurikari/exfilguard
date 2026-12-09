@@ -2063,3 +2063,218 @@ async fn h2_rejects_changed_malformed_and_duplicate_proxy_tokens() -> Result<()>
     harness.shutdown().await;
     Ok(())
 }
+
+/// A deterministic RFC 6455 origin. The first server frame shares the 101 write.
+async fn websocket_origin(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    requests: Arc<Mutex<Vec<String>>>,
+) -> Result<()> {
+    let mut tls = acceptor.accept(stream).await?;
+    let head = read_until_double_crlf(&mut tls).await?;
+    if head.is_empty() {
+        return Ok(());
+    } // TLS preflight
+    requests.lock().unwrap().push(head.clone());
+    if head.starts_with("GET /unauthorized ") {
+        tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\ndenied")
+            .await?;
+        return Ok(());
+    }
+    let accept = if head.starts_with("GET /invalid ") {
+        "wrong"
+    } else {
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    };
+    let mut opening = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: api\r\n\r\n").into_bytes();
+    opening.extend_from_slice(b"\x81\x05ready");
+    tls.write_all(&opening).await?;
+    loop {
+        let first = tls.read_u8().await?;
+        ensure!(first == 0x81, "expected text frame");
+        let length = tls.read_u8().await?;
+        ensure!((128..254).contains(&length), "expected short masked frame");
+        let mut mask = [0; 4];
+        tls.read_exact(&mut mask).await?;
+        let mut payload = vec![0; usize::from(length - 128)];
+        tls.read_exact(&mut payload).await?;
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+        let event: Value = serde_json::from_slice(&payload)?;
+        ensure!(event["type"] == "response.create");
+        tls.write_all(b"\x81\x04done").await?;
+    }
+}
+
+async fn websocket_client(
+    harness: &support::ProxyHarness,
+    authority: &str,
+    host: &str,
+    delegated: bool,
+    path: &str,
+) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+    let mut outer = harness.connect_tls().await?;
+    let token = if delegated {
+        format!("Proxy-Authorization: ExfilGuard {AUTHORIZATION_TOKEN}\r\n")
+    } else {
+        String::new()
+    };
+    outer
+        .write_all(
+            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{token}\r\n").as_bytes(),
+        )
+        .await?;
+    let head = read_until_double_crlf(&mut outer).await?;
+    ensure!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let mut roots = RootCertStore::empty();
+    roots.add(harness.ca.root_certificate_der())?;
+    let mut tls = TlsConnector::from(support::build_client_tls(roots)?)
+        .connect(ServerName::try_from("localhost")?, outer)
+        .await?;
+    let bearer = if delegated {
+        ""
+    } else {
+        "Authorization: Bearer client-key\r\n"
+    };
+    tls.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: api\r\nSec-WebSocket-Extensions: permessage-deflate\r\n{bearer}\r\n").as_bytes()).await?;
+    Ok(tls)
+}
+
+#[tokio::test]
+async fn websocket_api_sessions_enforce_both_policies_and_credential_limits() -> Result<()> {
+    let logs = LogCapture::new("info").await;
+    let dirs = TestDirs::new()?;
+    let ca = CertificateAuthority::load_builtin(&dirs.ca_dir)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let authority = format!("localhost:{}", listener.local_addr()?.port());
+    let acceptor = TlsAcceptor::from(support::build_upstream_tls_config(&ca, "localhost")?);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(websocket_origin(stream, acceptor.clone(), captured.clone()));
+        }
+    });
+    let base = format!("wss://{authority}");
+    let scope = format!("{base}/credential");
+    let services = AuthorizationFixture::spawn_with_rules(json!([
+        {"action":"ALLOW", "url_pattern":format!("{base}/credential*"), "credential":{
+            "credential_reference":CREDENTIAL_REFERENCE, "protected_headers":["authorization"], "body_access":"none"}},
+        {"action":"ALLOW"}
+    ])).await?;
+    let policy = PolicySpec::new("api")
+        .rule(RuleSpec::deny(&["GET"], format!("{base}/blocked")).status(403))
+        .rule(RuleSpec::allow_all_destinations(&["GET"]))
+        .rule(RuleSpec::allow_any(format!("https://{authority}/**")))
+        .rule(RuleSpec::allow_any(format!("{base}/credential*")).query_present(false))
+        .rule(RuleSpec::allow_any(format!("{base}/v1/responses")))
+        .rule(RuleSpec::allow_any(format!("{base}/invalid")))
+        .rule(RuleSpec::allow_any(format!("{base}/unauthorized")))
+        .rule(RuleSpec::allow_any(format!("{base}/blocked")));
+    let (_, policies) = TestConfigBuilder::new().policy(policy).render();
+    let mut clients = with_delegated_authorization(
+        "[[client]]\nname='lease'\ncidr='127.0.0.0/8'\npolicies=['api']\n".into(),
+        &scope,
+        BodyAccess::None,
+    );
+    clients.push_str("\n[[client]]\nname='local'\nfallback=true\npolicies=['api']\n");
+    let authorization = services.settings();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.root_certificate_der())?;
+    let harness = ProxyHarnessBuilder::with_dirs(dirs, &clients, &policies)
+        .with_proxy_root_store(roots)
+        .with_tls_proxy()
+        .with_settings(move |s| {
+            s.authorization = Some(authorization);
+            s.connect_tunnel_idle_timeout = 1;
+        })
+        .spawn()
+        .await?;
+    for (host, path, delegated, status) in [
+        (authority.as_str(), "/unknown", true, 403),
+        (authority.as_str(), "/blocked", true, 403),
+        (authority.as_str(), "/credential?extra", true, 403),
+        (authority.as_str(), "/credential-other", true, 403),
+        (authority.as_str(), "/v1/responses", true, 403),
+        ("localhost:1", "/credential", true, 421),
+    ] {
+        let mut tls = websocket_client(&harness, &authority, host, delegated, path).await?;
+        let response = read_until_double_crlf(&mut tls).await?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{path}: {response}"
+        );
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(services.credential_calls.load(Ordering::SeqCst), 0);
+    for (path, status) in [("/invalid", 502), ("/unauthorized", 401)] {
+        let mut tls = websocket_client(&harness, &authority, &authority, false, path).await?;
+        let response = read_until_double_crlf(&mut tls).await?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{response}"
+        );
+        if status == 401 {
+            let mut body = [0; 6];
+            tls.read_exact(&mut body).await?;
+            assert_eq!(&body, b"denied");
+        }
+    }
+    for (delegated, path, expected_reason) in [
+        (true, "/credential", "policy_reload"),
+        (true, "/credential", "authorization_expired"),
+        (false, "/v1/responses", "idle_timeout"),
+    ] {
+        let mut tls = websocket_client(&harness, &authority, &authority, delegated, path).await?;
+        let response = read_until_double_crlf(&mut tls).await?;
+        assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+        assert!(
+            response
+                .to_ascii_lowercase()
+                .contains("sec-websocket-protocol: api")
+        );
+        let mut ready = [0; 7];
+        tls.read_exact(&mut ready).await?;
+        assert_eq!(&ready, b"\x81\x05ready");
+        for input in ["first", "second"] {
+            let event = json!({"type":"response.create","input":input}).to_string();
+            let mask = [1, 2, 3, 4];
+            let mut frame = vec![0x81, 0x80 | event.len() as u8];
+            frame.extend(mask);
+            frame.extend(event.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+            tls.write_all(&frame).await?;
+            let mut reply = [0; 6];
+            tls.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"\x81\x04done");
+        }
+        match expected_reason {
+            "policy_reload" => harness.reload(&clients, &policies)?,
+            "authorization_expired" => {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(121)).await;
+                tokio::time::resume();
+            }
+            _ => {}
+        }
+        let report = logs
+            .wait_for(&format!("close_reason=\"{expected_reason}\""))
+            .await?;
+        assert!(report.contains(&format!("authority=\"{authority}\"")));
+        assert!(!report.contains("client-key") && !report.contains(PROTECTED_VALUE));
+    }
+    let heads = requests.lock().unwrap().clone();
+    assert_eq!(heads.len(), 5);
+    assert!(heads[2].contains(PROTECTED_VALUE));
+    assert!(heads[3].contains(PROTECTED_VALUE));
+    assert!(heads[4].contains("Bearer client-key"));
+    assert!(
+        heads
+            .iter()
+            .all(|h| !h.to_ascii_lowercase().contains("sec-websocket-extensions"))
+    );
+    assert_eq!(services.credential_calls.load(Ordering::SeqCst), 2);
+    harness.shutdown().await;
+    task.abort();
+    Ok(())
+}

@@ -221,6 +221,7 @@ pub fn scheme_name(scheme: Scheme) -> &'static str {
     match scheme {
         Scheme::Http => "http",
         Scheme::Https => "https",
+        Scheme::Wss => "wss",
     }
 }
 
@@ -253,12 +254,17 @@ impl ParsedRequest {
         peer: SocketAddr,
         path: impl Into<String>,
     ) -> AccessLogBuilder {
-        AccessLogBuilder::new(peer)
+        let log = AccessLogBuilder::new(peer)
             .apply_flow_context(self.flow.as_ref(), self.method.as_str())
             .method(self.method.as_str())
             .scheme(scheme_name(self.scheme))
             .host(self.host.clone())
-            .path(path)
+            .path(path);
+        if self.scheme == Scheme::Wss {
+            log.authority(self.authority_host()).transport("websocket")
+        } else {
+            log
+        }
     }
 
     pub fn authority_host(&self) -> &str {

@@ -27,7 +27,14 @@ pub(crate) fn build_upstream_request(
     buffer.extend_from_slice(request.authority_host().as_bytes());
     buffer.extend_from_slice(b"\r\n");
 
+    let websocket = request.scheme == crate::config::Scheme::Wss;
+    if websocket {
+        buffer.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: websocket\r\n");
+    }
     for header in headers.forward_headers() {
+        if websocket && header.lower_name() == "sec-websocket-extensions" {
+            continue;
+        }
         if expect_continue && header.lower_name() == "expect" {
             continue;
         }

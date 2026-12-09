@@ -100,6 +100,7 @@ pub struct AccessLogEvent {
     pub method: String,
     pub scheme: String,
     pub host: String,
+    pub authority: Option<String>,
     pub path: String,
     pub cache_lookup: Option<String>,
     pub cache_store: Option<String>,
@@ -138,6 +139,7 @@ impl AccessLogBuilder {
                 method: String::new(),
                 scheme: String::new(),
                 host: String::new(),
+                authority: None,
                 path: String::new(),
                 cache_lookup: None,
                 cache_store: None,
@@ -176,6 +178,11 @@ impl AccessLogBuilder {
 
     pub fn host(mut self, host: impl Into<String>) -> Self {
         self.event.host = host.into();
+        self
+    }
+
+    pub fn authority(mut self, authority: &str) -> Self {
+        self.event.authority = Some(authority.into());
         self
     }
 
@@ -353,6 +360,7 @@ pub fn log_access_with_level(event: AccessLogEvent, level: Level) {
         method,
         scheme,
         host,
+        authority,
         path,
         cache_lookup,
         cache_store,
@@ -412,6 +420,7 @@ pub fn log_access_with_level(event: AccessLogEvent, level: Level) {
         method,
         scheme,
         host,
+        authority = authority.as_deref(),
         path,
         cache_lookup = cache_lookup_field,
         cache_store = cache_store_field,

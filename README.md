@@ -215,10 +215,9 @@ connection.
 
 - Use ExfilGuard as an explicit proxy. Transparent interception is not
   documented or supported for deployment.
-- ExfilGuard rejects HTTP/1.1 Upgrade requests, including WebSocket handshakes,
-  with `501 Not Implemented` and closes the connection. Access logs record
-  `upgrade_unsupported`. It also rejects upstream `101 Switching Protocols`
-  responses. CONNECT tunnels forward bytes unchanged.
+- Inspected HTTP/1.1 supports WebSocket handshakes with an explicit
+  [WebSocket policy](docs/policies.md#websocket-sessions). Other protocol upgrades
+  receive `501 Not Implemented`. CONNECT tunnels forward bytes unchanged.
 - ExfilGuard rejects HTTP/1.0 requests and upstream HTTP/1.0 responses. It
   only supports HTTP/1.1 framing.
 

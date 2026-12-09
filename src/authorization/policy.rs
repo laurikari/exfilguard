@@ -149,6 +149,14 @@ pub(crate) fn authorize_credential(
         }),
         "credential request is outside the client's local limit"
     );
+    ensure!(
+        request.scheme != crate::config::Scheme::Wss
+            || !dynamic
+                .protected_headers
+                .iter()
+                .any(|name| name.as_str().starts_with("sec-websocket-")),
+        "WebSocket negotiation headers cannot carry injected credentials"
+    );
     let credential_reference = dynamic.credential_reference.clone();
     let protected_headers = dynamic.protected_headers.clone();
     let body_access = dynamic.body_access;

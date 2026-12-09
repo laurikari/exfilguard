@@ -77,6 +77,13 @@ combined with `false` is invalid; a suffix combined with `true` is valid and
 redundant. A query mismatch skips the rule, so a restrictive allowlist must not
 have a later broad allow that authorizes the other queries.
 
+A delegated WebSocket session requires an explicit `wss://` allow from both the
+local and service policies. For proxy-managed credentials, use the same scheme
+in the local credential limit. The finalized request uses `scheme = "wss"` and
+the handshake headers sent to the origin. Protected headers may carry API
+credentials; WebSocket negotiation headers are reserved. The session closes at
+policy expiry even if the upstream connection is still active.
+
 Only an allow rule may contain `credential`. ExfilGuard treats `credential_reference` only as a
 name. The reference, requested headers, body access, and request URL must fit a `credential_limit`
 on the selected client.

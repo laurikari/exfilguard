@@ -29,7 +29,7 @@ use super::super::codec::Http1HeaderAccumulator;
 use super::super::upstream::UpstreamPool;
 
 enum AllowedRequestResult {
-    CacheHit(ClientDisposition),
+    Finished(ClientDisposition),
     Forwarded {
         result: super::super::forward::ForwardResult,
         cache_lookup: Option<&'static str>,
@@ -53,6 +53,7 @@ where
     pub(super) response_body_timeout: Duration,
     pub(super) request_deadline: RequestDeadline,
     pub(super) response_progress: ResponseProgress,
+    pub(super) snapshot: &'a crate::policy::matcher::PolicySnapshot,
     pub(super) parsed: &'a ParsedRequest,
     pub(super) expect_continue: bool,
 }
@@ -69,26 +70,32 @@ where
 
         let deadline = self.request_deadline;
         let progress = self.response_progress.clone();
-        let allowed_result = deadline
-            .run(&progress, async {
-                let cache_lookup = match evaluate_cache(self, &decision, &log).await? {
-                    CacheEvaluation::Hit(disposition) => {
-                        return Ok(AllowedRequestResult::CacheHit(disposition));
-                    }
-                    CacheEvaluation::Miss => Some("miss"),
-                    CacheEvaluation::Bypass => Some("bypass"),
-                };
+        let allowed_result = if self.parsed.scheme == crate::config::Scheme::Wss {
+            super::websocket::serve(self, &decision, &log)
+                .await
+                .map(AllowedRequestResult::Finished)
+        } else {
+            deadline
+                .run(&progress, async {
+                    let cache_lookup = match evaluate_cache(self, &decision, &log).await? {
+                        CacheEvaluation::Hit(disposition) => {
+                            return Ok(AllowedRequestResult::Finished(disposition));
+                        }
+                        CacheEvaluation::Miss => Some("miss"),
+                        CacheEvaluation::Bypass => Some("bypass"),
+                    };
 
-                let result = forward_request(self, &decision).await?;
-                Ok(AllowedRequestResult::Forwarded {
-                    result,
-                    cache_lookup,
+                    let result = forward_request(self, &decision).await?;
+                    Ok(AllowedRequestResult::Forwarded {
+                        result,
+                        cache_lookup,
+                    })
                 })
-            })
-            .await;
+                .await
+        };
 
         let (success, cache_lookup) = match allowed_result {
-            Ok(AllowedRequestResult::CacheHit(disposition)) => return Ok(disposition),
+            Ok(AllowedRequestResult::Finished(disposition)) => return Ok(disposition),
             Ok(AllowedRequestResult::Forwarded {
                 result,
                 cache_lookup,

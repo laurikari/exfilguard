@@ -338,6 +338,7 @@ pub(crate) fn parse_url_pattern(raw: &str) -> Result<UrlPattern> {
     let scheme = match scheme_part {
         "http" => Scheme::Http,
         "https" => Scheme::Https,
+        "wss" => Scheme::Wss,
         other => bail!("unsupported scheme '{}'", other),
     };
 

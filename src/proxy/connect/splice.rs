@@ -29,7 +29,7 @@ pub struct ConnectTunnelTimeout;
 
 #[derive(Debug, Error)]
 #[error("CONNECT tunnel idle timeout exceeded")]
-struct ConnectTunnelIdleTimeout;
+pub(crate) struct ConnectTunnelIdleTimeout;
 
 #[derive(Debug, Error)]
 #[error("CONNECT tunnel failed after the downstream response was committed: {source}")]
@@ -178,6 +178,21 @@ where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let mut counts = (0, 0);
+    relay_counted(client_stream, upstream_stream, idle_timeout, &mut counts).await?;
+    Ok(counts)
+}
+
+pub(crate) async fn relay_counted<C, U>(
+    client_stream: &mut C,
+    upstream_stream: &mut U,
+    idle_timeout: Duration,
+    counts: &mut (u64, u64),
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
     let (mut client_reader, mut client_writer) = io::split(client_stream);
     let (mut upstream_reader, mut upstream_writer) = io::split(upstream_stream);
     let (activity_tx, activity_rx) = watch::channel(Instant::now());
@@ -189,6 +204,7 @@ where
         "CONNECT client",
         "upstream server",
         &activity_tx,
+        &mut counts.0,
     );
     let upstream_to_client = transfer_half(
         &mut upstream_reader,
@@ -197,12 +213,12 @@ where
         "upstream server",
         "CONNECT client",
         &activity_tx,
+        &mut counts.1,
     );
 
     let relay = async {
-        let (client_bytes, upstream_bytes) =
-            tokio::try_join!(client_to_upstream, upstream_to_client)?;
-        Ok((client_bytes, upstream_bytes))
+        tokio::try_join!(client_to_upstream, upstream_to_client)?;
+        Ok(())
     };
     tokio::pin!(relay);
     tokio::select! {
@@ -247,12 +263,12 @@ async fn transfer_half<R, W>(
     read_label: &str,
     write_label: &str,
     activity: &watch::Sender<Instant>,
-) -> Result<u64>
+    transferred: &mut u64,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut transferred = 0u64;
     let mut buffer = [0u8; 8192];
     loop {
         let read = reader
@@ -277,7 +293,7 @@ where
             format!("forwarding to {write_label} during CONNECT splice"),
         )
         .await?;
-        transferred = transferred.saturating_add(read as u64);
+        *transferred = transferred.saturating_add(read as u64);
         activity.send_replace(Instant::now());
     }
 
@@ -288,7 +304,7 @@ where
     )
     .await?;
 
-    Ok(transferred)
+    Ok(())
 }
 
 #[cfg(test)]

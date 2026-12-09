@@ -58,6 +58,7 @@ pub mod fuzzing {
                 }
                 let _ = binding.validate_request(&parsed);
             }
+            let _ = super::pipeline::valid_websocket_headers(&head.headers);
             let _ = head.headers.expect_continue();
             let _ = head.headers.content_length();
             let _ = super::cache_control::request_cache_bypass(&head.headers.forward_header_map());

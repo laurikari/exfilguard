@@ -172,7 +172,7 @@ impl UpstreamConnection {
             .unwrap_or_else(|| request.scheme.default_port());
         let (upstream_tcp, peer) = upstream::connect_to_addrs(addresses, connect_timeout).await?;
         let metrics = crate::metrics::track_upstream_connection();
-        let stream = if request.scheme == Scheme::Https {
+        let stream = if matches!(request.scheme, Scheme::Https | Scheme::Wss) {
             let server_name = ServerName::try_from(request.host.as_str())
                 .map_err(|_| anyhow!("invalid upstream host for TLS '{}'", request.host))?
                 .to_owned();

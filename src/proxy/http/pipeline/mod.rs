@@ -3,6 +3,8 @@ mod forward;
 mod handler;
 mod parse;
 mod respond;
+mod websocket;
+pub(super) use websocket::valid_websocket_headers;
 
 use std::time::Instant;
 

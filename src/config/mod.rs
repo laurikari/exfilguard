@@ -202,6 +202,14 @@ pub(crate) fn validate_policy_rules(policy: &Policy) -> Result<()> {
         }
 
         if let Some(pattern) = &rule.url_pattern {
+            if pattern.scheme == Scheme::Wss {
+                ensure!(
+                    matches!(&rule.methods, MethodMatch::Any)
+                        || matches!(&rule.methods, MethodMatch::List(list) if list.as_slice() == [Method::GET]),
+                    "wss rules only support GET"
+                );
+                ensure!(rule.cache.is_none(), "wss sessions cannot be cached");
+            }
             validate_host_pattern(pattern.host.as_ref())
                 .with_context(|| format!("policy '{}' has invalid url_pattern", policy.name))?;
             if let Some(path) = &pattern.path {

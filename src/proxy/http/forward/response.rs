@@ -40,6 +40,29 @@ where
     S: AsyncRead + Unpin,
     C: AsyncWrite + Unpin,
 {
+    read_response_head(
+        upstream_reader,
+        client,
+        timeouts,
+        upstream_peer,
+        max_header_bytes,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn read_response_head<S, C>(
+    upstream_reader: &mut BufReader<S>,
+    client: &mut C,
+    timeouts: &ForwardTimeouts,
+    upstream_peer: SocketAddr,
+    max_header_bytes: usize,
+    websocket: bool,
+) -> Result<(Http1ResponseHead, u64)>
+where
+    S: AsyncRead + Unpin,
+    C: AsyncWrite + Unpin,
+{
     let mut informational_bytes = 0u64;
     let mut informational_started = false;
     let mut budget = HeaderBudget::new(
@@ -63,6 +86,9 @@ where
             .await?;
 
             if head.status == StatusCode::SWITCHING_PROTOCOLS {
+                if websocket {
+                    return Ok(head);
+                }
                 bail!("upstream attempted protocol upgrade (101 Switching Protocols)");
             }
 
@@ -182,7 +208,7 @@ pub(crate) fn determine_response_body_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn relay_body<S, C>(
+pub(crate) async fn relay_body<S, C>(
     upstream: &mut BufReader<S>,
     client: &mut C,
     payload_copy: Option<&mut PayloadCopy<'_>>,

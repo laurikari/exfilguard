@@ -111,13 +111,14 @@ pub struct UrlPattern {
 pub enum Scheme {
     Http,
     Https,
+    Wss,
 }
 
 impl Scheme {
     pub const fn default_port(self) -> u16 {
         match self {
             Scheme::Http => 80,
-            Scheme::Https => 443,
+            Scheme::Https | Scheme::Wss => 443,
         }
     }
 }

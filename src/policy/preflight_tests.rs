@@ -256,3 +256,17 @@ fn preflight_does_not_combine_partial_denies() {
         true,
     );
 }
+
+#[test]
+fn websocket_preflight_observes_scheme_and_handshake_method() {
+    let mut websocket = allow(&["ANY"], "/events", None);
+    websocket.url_pattern = Some(parse_url_pattern("wss://api.example.test/events").unwrap());
+    check(vec![websocket.clone()], true);
+    check(
+        vec![deny(allow(&["GET"], "/**", None)), websocket.clone()],
+        true,
+    );
+    let mut deny_get = deny(allow(&["GET"], "/**", None));
+    deny_get.url_pattern = None;
+    check(vec![deny_get, websocket], false);
+}

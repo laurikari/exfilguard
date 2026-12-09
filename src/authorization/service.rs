@@ -97,6 +97,7 @@ impl AuthorizationToken {
 pub(crate) struct ResolvedAuthorizationPolicy {
     pub(crate) dynamic: DynamicPolicy,
     pub(crate) policy_version: Arc<str>,
+    pub(crate) expires_at: u64,
     wall_valid_until: u64,
     valid_until: Instant,
 }
@@ -113,6 +114,7 @@ impl ResolvedAuthorizationPolicy {
         Arc::new(Self {
             dynamic: DynamicPolicy::compile_rules(rules).unwrap(),
             policy_version: Arc::from("test-policy"),
+            expires_at: now + 60,
             wall_valid_until: now + 60,
             valid_until: Instant::now() + Duration::from_secs(60),
         })
@@ -722,6 +724,7 @@ impl PolicyResolver {
         Ok(Arc::new(ResolvedAuthorizationPolicy {
             dynamic,
             policy_version: Arc::from(policy_version),
+            expires_at,
             wall_valid_until,
             valid_until,
         }))
@@ -1205,6 +1208,7 @@ mod tests {
             )])
             .unwrap(),
             policy_version: Arc::from("expired-policy"),
+            expires_at: now + 60,
             wall_valid_until: now,
             valid_until: Instant::now(),
         });

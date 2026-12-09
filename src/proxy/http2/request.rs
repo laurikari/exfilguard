@@ -70,10 +70,7 @@ fn sanitize_request_parts(
         .authority()
         .map(|auth| auth.as_str())
         .ok_or_else(|| anyhow!("HTTP/2 request missing :authority pseudo header"))?;
-    let scheme = match parsed.scheme {
-        Scheme::Http => "http",
-        Scheme::Https => "https",
-    };
+    let scheme = crate::proxy::request::scheme_name(parsed.scheme);
     let path = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
 
     sanitizer
@@ -151,10 +148,7 @@ pub(super) fn reject_expect_header(headers: &HeaderMap) -> Result<()> {
 
 pub(super) fn build_upstream_uri(request: &ParsedRequest) -> Result<Uri> {
     let mut builder = Uri::builder();
-    builder = builder.scheme(match request.scheme {
-        Scheme::Http => "http",
-        Scheme::Https => "https",
-    });
+    builder = builder.scheme(crate::proxy::request::scheme_name(request.scheme));
 
     let authority = request.authority_host();
     builder = builder.authority(authority);

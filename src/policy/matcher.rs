@@ -60,6 +60,10 @@ impl PolicySnapshot {
         Self { compiled, matcher }
     }
 
+    pub(crate) fn same_generation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.compiled, &other.compiled)
+    }
+
     pub fn client_count(&self) -> usize {
         self.compiled.clients.len()
     }
@@ -224,6 +228,12 @@ pub(crate) fn evaluate_policy(
     }
 
     for rule in policy.rules.iter() {
+        if request.scheme == Scheme::Wss
+            && matches!(rule.action, RuleAction::Allow)
+            && rule.url.is_none()
+        {
+            continue;
+        }
         if !rule.methods.allows(request.method)
             || !request.matches_query_presence(rule.query_present)
         {
@@ -270,7 +280,8 @@ pub(crate) fn evaluate_tls_bump_preflight<'a>(
             continue;
         }
         if let Some(url) = &rule.url
-            && !url.matches_authority(request.scheme, request.host, request.port)
+            && (!matches!(url.scheme, Scheme::Https | Scheme::Wss)
+                || !url.matches_authority(url.scheme, request.host, request.port))
         {
             continue;
         }
@@ -290,7 +301,15 @@ pub(crate) fn evaluate_tls_bump_preflight<'a>(
 }
 
 fn deny_covers_allow(deny: &CompiledRule, allow: &CompiledRule) -> bool {
-    if !deny.methods.covers(&allow.methods) {
+    let scheme = allow.url.as_ref().map_or(Scheme::Https, |url| url.scheme);
+    if deny.url.as_ref().is_some_and(|url| url.scheme != scheme) {
+        return false;
+    }
+    let methods_covered = match scheme {
+        Scheme::Wss => deny.methods.allows(&Method::GET),
+        _ => deny.methods.covers(&allow.methods),
+    };
+    if !methods_covered {
         return false;
     }
 
@@ -304,7 +323,8 @@ fn deny_covers_allow(deny: &CompiledRule, allow: &CompiledRule) -> bool {
         // Only OPTIONS can use '*', which an unconstrained path accepts but
         // '/**' does not. All other valid request paths start with '/'.
         (Some(deny), None) => {
-            deny.original().as_ref() == "/**" && !allow.methods.allows(&Method::OPTIONS)
+            deny.original().as_ref() == "/**"
+                && (scheme == Scheme::Wss || !allow.methods.allows(&Method::OPTIONS))
         }
     };
 

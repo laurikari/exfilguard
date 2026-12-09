@@ -176,7 +176,11 @@ where
             crate::metrics::record_authentication("success");
         }
         let authorization_token = client_session.authorization_token();
-        if headers.requests_upgrade() {
+        if headers.requests_upgrade()
+            && !(binding.is_some()
+                && method == Method::GET
+                && super::pipeline::valid_websocket_headers(&headers))
+        {
             let scheme = if method == Method::CONNECT {
                 Scheme::Https
             } else {

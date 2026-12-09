@@ -193,7 +193,7 @@ suffix without an explicit path, such as `https://example.com?x`, matches `/`.
 
 ### Scheme
 
-Use `http` or `https`.
+Use `http`, `https`, or `wss`.
 
 ### Host Matching
 
@@ -230,7 +230,7 @@ or expanded IPv6 spellings remain supported.
 
 ### Port
 
-Optional. Defaults to 80 for HTTP, 443 for HTTPS.
+Optional. Defaults to 80 for HTTP, 443 for HTTPS and WSS.
 
 ```toml
 url_pattern = "https://example.com:8443/api/**"
@@ -352,6 +352,37 @@ path and path-wildcard requirements when constructing URL patterns.
 ```
 
 ---
+
+## WebSocket sessions
+
+A `wss://` rule permits an HTTP/1.1 WebSocket handshake inside inspected TLS.
+For example, a client using the Responses API can open this endpoint:
+
+```toml
+[[policy.rule]]
+action = "ALLOW"
+url_pattern = "wss://api.openai.com/v1/responses"
+query_present = false
+```
+
+The scheme distinguishes the session from an ordinary HTTPS GET or POST to the
+same URL. Only a matching WSS allow grants the session. A DENY without a URL
+pattern can still match it. Rules retain their usual order, canonical path and
+port matching, and query constraints. The wire method is GET. Omit `methods` or
+use GET or ANY. The handshake uses a dedicated connection and bypasses the cache.
+
+Clients can supply API headers. With delegated authorization the service must
+also issue a WSS allow; injected credentials require a matching WSS
+`credential_limit.origin_scope`. ExfilGuard validates the server's handshake and
+selected subprotocol. It omits extension offers. Subsequent messages flow
+in both directions and the endpoint enforces operation-level permissions.
+
+The connection counts against the client's connection limit and uses
+`connect_tunnel_idle_timeout` and `connect_tunnel_max_lifetime`. A successful
+policy reload or delegated policy expiry closes it. The opening access record
+contains the request authority and follows `log_queries`. A closure event with
+the same request ID records elapsed time, bytes in both directions, and the
+close reason. Message contents and API keys are excluded from these events.
 
 ## HTTPS Modes
 

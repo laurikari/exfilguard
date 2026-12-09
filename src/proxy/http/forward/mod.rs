@@ -1,7 +1,7 @@
 mod cache;
 mod connection;
 mod request;
-mod response;
+pub(super) mod response;
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -25,7 +25,6 @@ use super::codec::Http1HeaderAccumulator;
 use super::upstream::{UpstreamConnection, UpstreamKey, UpstreamPool};
 
 pub(crate) use connection::UpstreamIo;
-#[cfg(test)]
 pub(crate) use request::build_upstream_request;
 #[cfg(feature = "fuzzing")]
 pub(crate) use response::normalize_final_response_framing;

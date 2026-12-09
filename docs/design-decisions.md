@@ -724,19 +724,21 @@ proxy server certificate files.
 ## Some protocol features stay out of scope
 
 ExfilGuard does not currently support some protocol features, including
-HTTP/1.0 and upgrade-style flows such as WebSocket over HTTP/1.1.
+HTTP/1.0, plaintext upgrades, and HTTP/2 Extended CONNECT.
 
 HTTP/2 server push is unsupported and disabled in the initial upstream
 handshake. ExfilGuard does not consume or forward pushed responses, so accepting
 push promises would retain unprocessed stream state. The `h2` library rejects
 upstreams that send promises despite this setting with a protocol error.
 
-Supporting protocol upgrades would require separate policy, connection-lifetime,
-and forwarding behavior. `proxy::http::dispatch::serve_http_loop` rejects HTTP/1.1
-requests containing an `Upgrade` header or an `upgrade` connection token with
-501 and closes the client connection. This check runs before policy evaluation
-or forwarding, after client authentication. Access logs identify the failure as
-`upgrade_unsupported`. Established CONNECT tunnels remain opaque.
+Inspected HTTP/1.1 WebSocket sessions require an explicit `wss://` rule.
+The outer CONNECT authorizes transport setup. The inner GET authorizes a
+bidirectional session at the bound endpoint. One session can carry multiple
+application operations. Operators delegate those operations to the endpoint and
+its credential. A validated switch uses a dedicated upstream connection and
+the tunnel relay limits. A successful policy reload closes the session; a
+delegated policy also bounds it by its expiry. Other HTTP/1.1 upgrades receive
+501 after client authentication. Established CONNECT tunnels remain opaque.
 
 Inspected live forwarding also preserves the HTTP version across the client
 and upstream legs instead of translating between HTTP/1.1 and HTTP/2. The

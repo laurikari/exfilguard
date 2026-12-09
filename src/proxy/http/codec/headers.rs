@@ -93,6 +93,7 @@ pub(crate) struct Http1HeaderAccumulator {
     headers: Vec<Http1HeaderLine>,
     proxy_authorizations: Vec<Zeroizing<Vec<u8>>>,
     upgrade_present: bool,
+    websocket_upgrade: bool,
 }
 
 impl Http1HeaderAccumulator {
@@ -102,6 +103,7 @@ impl Http1HeaderAccumulator {
             headers: Vec::new(),
             proxy_authorizations: Vec::new(),
             upgrade_present: false,
+            websocket_upgrade: false,
         }
     }
 
@@ -113,6 +115,8 @@ impl Http1HeaderAccumulator {
         };
         let action = self.sanitizer.record(name, value, line_len)?;
         if name.eq_ignore_ascii_case("upgrade") {
+            self.websocket_upgrade =
+                !self.upgrade_present && value.eq_ignore_ascii_case("websocket");
             self.upgrade_present = true;
         }
         if name.eq_ignore_ascii_case("proxy-authorization") {
@@ -191,6 +195,16 @@ impl Http1HeaderAccumulator {
 
     pub fn wants_connection_close(&self) -> bool {
         self.has_connection_token("close")
+    }
+
+    pub fn websocket_upgrade(&self) -> bool {
+        self.websocket_upgrade
+            && self.has_connection_token("upgrade")
+            && self
+                .sanitizer
+                .connection_tokens()
+                .iter()
+                .all(|t| matches!(t.as_str(), "upgrade" | "keep-alive"))
     }
 
     pub fn requests_upgrade(&self) -> bool {
