@@ -763,9 +763,11 @@ peer_uid = 1001
 Use an absolute Unix socket path in a directory controlled by the operator.
 `peer_uid` is the audit listener's UID as seen by ExfilGuard. The audit listener
 should also restrict who can connect. For each admitted request ExfilGuard opens
-a connection and sends one JSON line with `request_id`, `client`, `method`,
-`scheme`, `authority`, and `raw_path_and_query`. The authority is validated and
-the raw target includes the query (even an empty `?`) regardless of
+a connection and sends one JSON line with `request_id`, `client`, `client_ip`,
+`method`, `scheme`, `authority`, and `raw_path_and_query`. `client_ip` is the
+same IP address string as in the completion access record: the socket peer or
+the source accepted from a trusted PROXY protocol header. The authority is
+validated and the raw target includes the query (even an empty `?`) regardless of
 `log_queries`. The record includes no request headers, proxy credentials, or
 body; the URL itself can contain sensitive query values.
 

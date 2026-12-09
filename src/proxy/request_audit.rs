@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::{net::IpAddr, time::Duration};
 
 use anyhow::{Result, ensure};
 use http::Method;
@@ -14,7 +14,10 @@ use zeroize::Zeroizing;
 
 use crate::settings::RequestAuditSettings;
 
-use super::request::{ParsedRequest, scheme_name};
+use super::{
+    policy_eval::RequestLogContext,
+    request::{ParsedRequest, scheme_name},
+};
 
 const AUDIT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_PENDING: usize = 64;
@@ -32,6 +35,7 @@ pub(crate) struct AuditUnavailable;
 struct Admission<'a> {
     request_id: &'a str,
     client: &'a str,
+    client_ip: IpAddr,
     method: &'a str,
     scheme: &'static str,
     authority: &'a str,
@@ -75,7 +79,7 @@ pub(crate) async fn require(
     audit: Option<&RequestAudit>,
     request: &ParsedRequest,
     client: &str,
-    request_id: &str,
+    log: &RequestLogContext<'_>,
 ) -> Result<(), AuditUnavailable> {
     let Some(audit) = audit else {
         return Ok(());
@@ -85,8 +89,9 @@ pub(crate) async fn require(
     }
     audit
         .commit(Admission {
-            request_id,
+            request_id: log.request_id(),
             client,
+            client_ip: log.peer().ip(),
             method: request.method.as_str(),
             scheme: scheme_name(request.scheme),
             authority: request.authority_host(),

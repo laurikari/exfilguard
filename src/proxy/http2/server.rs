@@ -845,7 +845,7 @@ impl RequestHandler for Http2RequestHandler {
                     self.ctx.request_audit.as_deref(),
                     &self.ctx.meta.parsed,
                     &decision.client,
-                    log.request_id(),
+                    &log,
                 )
                 .await?;
                 let success = self.forward_request(&decision, cache_miss).await?;

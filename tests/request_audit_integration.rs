@@ -3,7 +3,7 @@ mod support;
 use std::time::Duration;
 
 use anyhow::Result;
-use exfilguard::settings::RequestAuditSettings;
+use exfilguard::settings::{ProxyProtocolMode, RequestAuditSettings};
 use http::{Method, Request, StatusCode};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -76,11 +76,12 @@ async fn inspected_http1_requires_a_matching_durable_acknowledgement() -> Result
     fixture.http1_client().send(&request).await?;
     let (record, socket) = sink.receive().await?;
     assert_eq!(record["client"], "default");
+    assert_eq!(record["client_ip"], "127.0.0.1");
     assert_eq!(record["scheme"], "https");
     assert_eq!(record["authority"], authority);
     assert_eq!(record["method"], "GET");
     assert_eq!(record["raw_path_and_query"], path);
-    assert_eq!(record.as_object().unwrap().len(), 6, "{record}");
+    assert_eq!(record.as_object().unwrap().len(), 7, "{record}");
     assert_eq!(fixture.request_count(), 0);
     AuditSink::acknowledge(&record, socket).await?;
     let response = fixture.http1_client().read_response_with_length().await?;
@@ -120,6 +121,7 @@ async fn inspected_http2_audit_failure_leaves_the_session_usable() -> Result<()>
         let uri = Request::builder().method(Method::GET).uri(&url).body(())?;
         let (response, receipt) = tokio::join!(client.request_text(uri), async {
             let (record, socket) = sink.receive().await?;
+            assert_eq!(record["client_ip"], "127.0.0.1");
             assert_eq!(record["authority"], authority);
             assert_eq!(record["raw_path_and_query"], "/events?");
             if acknowledge {
@@ -132,6 +134,55 @@ async fn inspected_http2_audit_failure_leaves_the_session_usable() -> Result<()>
     }
     client.shutdown().await;
     fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn audit_and_completion_use_the_verified_proxy_source() -> Result<()> {
+    let logs = LogCapture::new("info").await;
+    let sink = AuditSink::new()?;
+    let settings = sink.settings.clone();
+    let origin = TestUpstream::http_ok("ok").await?;
+    let authority = origin.addr();
+    let (clients, policies) = TestConfigBuilder::new()
+        .default_client(&["allow"])
+        .policy(
+            PolicySpec::new("allow")
+                .rule(RuleSpec::allow(&["GET"], format!("http://{authority}/"))),
+        )
+        .render();
+    let harness = ProxyHarnessBuilder::new(&clients, &policies)?
+        .with_settings(move |proxy| {
+            proxy.request_audit = Some(settings);
+            proxy.proxy_protocol = ProxyProtocolMode::Required;
+            proxy.proxy_protocol_allowed_cidrs = Some(vec!["127.0.0.1/32".parse().unwrap()]);
+        })
+        .spawn()
+        .await?;
+    for ip in ["203.0.113.10", "203.0.113.11"] {
+        let mut client = ProxyClient::connect(harness.addr).await?;
+        client
+            .send(format!(
+                "PROXY TCP4 {ip} 192.0.2.1 5555 3128\r\nGET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            ))
+            .await?;
+        let (record, socket) = sink.receive().await?;
+        assert_eq!(record["client"], "default");
+        assert_eq!(record["client_ip"], ip);
+        AuditSink::acknowledge(&record, socket).await?;
+        let response = client.read_response().await?;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let client_ip = format!("client_ip={ip}");
+        let request_id = format!("request_id={}", record["request_id"]);
+        let output = logs.wait_for(&client_ip).await?;
+        assert!(
+            output
+                .lines()
+                .any(|line| line.contains(&client_ip) && line.contains(&request_id)),
+            "{output}"
+        );
+    }
+    harness.shutdown().await;
     Ok(())
 }
 

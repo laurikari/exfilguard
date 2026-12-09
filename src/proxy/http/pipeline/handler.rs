@@ -83,7 +83,7 @@ where
                     self.app.request_audit.as_deref(),
                     self.parsed,
                     &decision.client,
-                    log.request_id(),
+                    &log,
                 )
                 .await?;
                 let result = forward_request(self, &decision).await?;
