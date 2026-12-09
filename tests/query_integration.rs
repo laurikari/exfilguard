@@ -87,12 +87,14 @@ const CASES: &[(&str, bool)] = &[
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inspected_http1_matches_literal_queries_and_preserves_targets() -> Result<()> {
+    let logs = LogCapture::new("info,exfilguard::proxy::cache=trace").await;
     let mut fixture = BumpedTlsFixture::new(
         BumpedTlsOptions::new("localhost", "queries", query_policy())
-            .upstream_mode(UpstreamMode::Http1Inspect),
+            .upstream_mode(UpstreamMode::Http1Inspect)
+            .with_settings(|settings| settings.log_queries = true),
     )
     .await?;
-    let authority = format!("localhost:{}", fixture.upstream_addr().port());
+    let authority = format!("LOCALHOST:{}", fixture.upstream_addr().port());
     let mut allowed_targets = Vec::new();
     for absolute in [false, true] {
         for &(path, allowed) in CASES {
@@ -123,6 +125,19 @@ async fn inspected_http1_matches_literal_queries_and_preserves_targets() -> Resu
     assert_eq!(captured.len(), allowed_targets.len());
     for (request, expected) in captured.iter().zip(allowed_targets) {
         assert!(request.head.starts_with(&expected), "{}", request.head);
+        assert!(request.head.contains(&format!("\r\nHost: {authority}\r\n")));
+    }
+    for path in ["/empty?", "/%64ownload?file=allowed.md"] {
+        let log_match = format!("host=\"localhost\" authority=\"{authority}\" path=\"{path}\"");
+        let output = logs.wait_for(&log_match).await?;
+        assert!(
+            output.lines().any(|line| {
+                line.contains(&log_match)
+                    && line.contains("status=200")
+                    && line.contains("effective_mode=\"bump\"")
+            }),
+            "{output}"
+        );
     }
     fixture.shutdown().await;
     Ok(())
