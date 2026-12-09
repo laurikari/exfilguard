@@ -10,6 +10,7 @@ pub mod http2;
 pub mod listener;
 pub mod policy_eval;
 pub mod policy_response;
+mod relay;
 pub mod request;
 pub mod request_pipeline;
 mod resolver;

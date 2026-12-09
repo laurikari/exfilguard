@@ -1,7 +1,9 @@
 mod cache;
 mod connection;
 mod request;
-pub(super) mod response;
+mod response;
+mod websocket;
+pub(super) use websocket::{WebSocketRequest, open_websocket};
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -25,7 +27,8 @@ use super::codec::Http1HeaderAccumulator;
 use super::upstream::{UpstreamConnection, UpstreamKey, UpstreamPool};
 
 pub(crate) use connection::UpstreamIo;
-pub(crate) use request::build_upstream_request;
+#[cfg(test)]
+pub(super) use request::build_upstream_request;
 #[cfg(feature = "fuzzing")]
 pub(crate) use response::normalize_final_response_framing;
 pub(crate) use response::{ResponseBodyPlan, determine_response_body_plan};

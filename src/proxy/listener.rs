@@ -202,6 +202,7 @@ async fn handle_connection(
     let revoked = async {
         while policies.changed().await.is_ok() {
             if !session.valid(&policies.borrow_and_update(), peer.ip()) {
+                session.mark_closing(crate::authentication::ConnectionCloseReason::ClientRevoked);
                 info!(peer = %peer, client = ?session.client_name(), "closing connection after client configuration changed");
                 return;
             }
@@ -220,8 +221,9 @@ async fn handle_connection(
         }
     };
     tokio::select! {
-        result = serve => result,
+        biased;
         _ = revoked => Ok(()),
+        result = serve => result,
     }
 }
 

@@ -732,13 +732,15 @@ push promises would retain unprocessed stream state. The `h2` library rejects
 upstreams that send promises despite this setting with a protocol error.
 
 Inspected HTTP/1.1 WebSocket sessions require an explicit `wss://` rule.
-The outer CONNECT authorizes transport setup. The inner GET authorizes a
+The outer CONNECT is transport preflight. The inner GET authorizes a
 bidirectional session at the bound endpoint. One session can carry multiple
 application operations. Operators delegate those operations to the endpoint and
 its credential. A validated switch uses a dedicated upstream connection and
-the tunnel relay limits. A successful policy reload closes the session; a
-delegated policy also bounds it by its expiry. Other HTTP/1.1 upgrades receive
-501 after client authentication. Established CONNECT tunnels remain opaque.
+the tunnel idle limit. The inspected connection owns the maximum lifetime,
+including time spent serving earlier HTTPS requests. Policy reload and
+delegated policy expiry apply from the opening exchange through closure.
+Other HTTP/1.1 upgrades receive 501 after client authentication. Established
+CONNECT tunnels remain opaque.
 
 Inspected live forwarding also preserves the HTTP version across the client
 and upstream legs instead of translating between HTTP/1.1 and HTTP/2. The

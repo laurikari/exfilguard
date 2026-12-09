@@ -92,6 +92,13 @@ impl ResponseProgress {
         self.inner.state.load(Ordering::Acquire) != 0
     }
 
+    pub fn started_status(&self) -> Option<StatusCode> {
+        self.has_started().then(|| {
+            StatusCode::from_u16(self.inner.status.load(Ordering::Relaxed))
+                .expect("recorded HTTP status")
+        })
+    }
+
     fn is_complete(&self) -> bool {
         self.inner.state.load(Ordering::Acquire) == RESPONSE_COMPLETE
     }

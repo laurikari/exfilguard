@@ -2,7 +2,7 @@ mod bump;
 mod handler;
 mod resolve;
 mod session;
-pub(crate) mod splice;
+mod splice;
 mod target;
 
 pub(crate) use self::handler::{ConnectRequest, handle_connect};

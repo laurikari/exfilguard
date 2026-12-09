@@ -111,9 +111,15 @@ pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     };
 
     if let Some(limit) = app.settings.connect_tunnel_max_lifetime() {
-        match timeout(limit, serve).await {
+        tokio::pin!(serve);
+        match timeout(limit, &mut serve).await {
             Ok(result) => result?,
-            Err(_) => return Err(anyhow!("CONNECT tunnel max lifetime exceeded")),
+            Err(_) => {
+                if let Some(session) = &flow_context.client_session {
+                    session.mark_closing(crate::authentication::ConnectionCloseReason::MaxLifetime);
+                }
+                return Err(anyhow!("CONNECT tunnel max lifetime exceeded"));
+            }
         }
     } else {
         serve.await?;

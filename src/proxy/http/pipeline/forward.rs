@@ -26,7 +26,7 @@ where
         handler.parsed,
         &handler.headers,
         handler.body_plan,
-        handler.connect_binding,
+        handler.transport.binding(),
         &ForwardTimeouts {
             connect: handler.app.settings.upstream_connect_timeout(),
             request_io: handler.request_body_timeout,

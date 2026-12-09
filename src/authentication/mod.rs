@@ -5,7 +5,9 @@ pub use hash::{PasswordAlgorithm, PasswordHash, generate_hash};
 pub(crate) use session::challenges;
 #[cfg(feature = "fuzzing")]
 pub use session::fuzz_basic_header;
-pub(crate) use session::{AuthenticationError, ConnectionSession, PasswordVerifier};
+pub(crate) use session::{
+    AuthenticationError, ConnectionCloseReason, ConnectionSession, PasswordVerifier,
+};
 
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]

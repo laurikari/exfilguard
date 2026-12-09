@@ -66,25 +66,22 @@ where
     }
 }
 
-pub struct CountingWriter<W> {
+/// Keep the count of accepted bytes visible to the caller even when a write is cancelled.
+pub struct CountingWriter<'a, W> {
     inner: W,
-    bytes_written: u64,
+    bytes_written: &'a mut u64,
 }
 
-impl<W> CountingWriter<W> {
-    pub fn new(inner: W) -> Self {
+impl<'a, W> CountingWriter<'a, W> {
+    pub fn new(inner: W, bytes_written: &'a mut u64) -> Self {
         Self {
             inner,
-            bytes_written: 0,
+            bytes_written,
         }
-    }
-
-    pub fn bytes_written(&self) -> u64 {
-        self.bytes_written
     }
 }
 
-impl<W> AsyncWrite for CountingWriter<W>
+impl<W> AsyncWrite for CountingWriter<'_, W>
 where
     W: AsyncWrite + Unpin,
 {
@@ -95,7 +92,7 @@ where
     ) -> Poll<std::io::Result<usize>> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(written)) => {
-                self.bytes_written = self.bytes_written.saturating_add(written as u64);
+                *self.bytes_written = self.bytes_written.saturating_add(written as u64);
                 Poll::Ready(Ok(written))
             }
             other => other,
@@ -166,6 +163,25 @@ pub async fn write_all_with_timeout<W: AsyncWrite + Unpin, C: Into<String>>(
     context: C,
 ) -> Result<()> {
     timeout_with_context(timeout, writer.write_all(buf), context).await
+}
+
+/// Deliver a complete message before the peer is expected to reply, including
+/// ciphertext retained by a buffered TLS writer.
+pub async fn write_all_and_flush<W: AsyncWrite + Unpin, C: Into<String>>(
+    writer: &mut W,
+    bytes: &[u8],
+    timeout: Duration,
+    context: C,
+) -> Result<()> {
+    timeout_with_context(
+        timeout,
+        async {
+            writer.write_all(bytes).await?;
+            writer.flush().await
+        },
+        context,
+    )
+    .await
 }
 
 pub async fn copy_with_write_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(

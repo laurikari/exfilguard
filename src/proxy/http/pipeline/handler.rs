@@ -9,7 +9,6 @@ use async_trait::async_trait;
 use crate::proxy::{
     AppContext,
     allow_log::log_allow_success,
-    connect::ResolvedTarget,
     forward_error::{ForwardErrorKind, classify_forward_error, log_forward_error},
     forward_limits::{AllowLogTracker, RequestDeadline, ResponseProgress},
     policy_eval, policy_response,
@@ -17,12 +16,12 @@ use crate::proxy::{
     request_pipeline::RequestHandler,
 };
 
-use super::ClientDisposition;
 use super::cache::{CacheEvaluation, evaluate_cache};
 use super::forward::{
     build_allow_log_stats, forward_request, handle_forward_success, respond_forward_error,
 };
 use super::respond::shutdown_stream;
+use super::{ClientDisposition, RequestTransport};
 
 use super::super::body::BodyPlan;
 use super::super::codec::Http1HeaderAccumulator;
@@ -40,10 +39,10 @@ pub(super) struct Http1RequestHandler<'a, S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    pub(super) transport: &'a RequestTransport<'a>,
     pub(super) reader: &'a mut BufReader<S>,
     pub(super) upstream_pool: &'a mut UpstreamPool,
     pub(super) app: &'a AppContext,
-    pub(super) connect_binding: Option<&'a ResolvedTarget>,
     pub(super) headers: Http1HeaderAccumulator,
     pub(super) body_plan: BodyPlan,
     pub(super) log_tracker: AllowLogTracker,
@@ -70,8 +69,9 @@ where
 
         let deadline = self.request_deadline;
         let progress = self.response_progress.clone();
-        let allowed_result = if self.parsed.scheme == crate::config::Scheme::Wss {
-            super::websocket::serve(self, &decision, &log)
+        let allowed_result = if let RequestTransport::WebSocket { binding, offer } = self.transport
+        {
+            super::websocket::serve(self, binding, offer, &decision, &log)
                 .await
                 .map(AllowedRequestResult::Finished)
         } else {

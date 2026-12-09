@@ -14,7 +14,8 @@ use crate::proxy::request::{RequestFlowContext, request_target_for_log, scheme_n
 
 use super::codec::{Http1RequestHead, read_http1_request_head};
 use super::pipeline::{
-    ClientDisposition, RequestContext, handle_non_connect, respond_with_access_log,
+    ClientDisposition, RequestContext, RequestTransport, handle_non_connect,
+    respond_with_access_log,
 };
 use super::upstream::UpstreamPool;
 
@@ -176,43 +177,46 @@ where
             crate::metrics::record_authentication("success");
         }
         let authorization_token = client_session.authorization_token();
-        if headers.requests_upgrade()
-            && !(binding.is_some()
-                && method == Method::GET
-                && super::pipeline::valid_websocket_headers(&headers))
-        {
-            let scheme = if method == Method::CONNECT {
-                Scheme::Https
-            } else {
-                fallback_scheme
+        let transport = if headers.requests_upgrade() {
+            let Some((binding, offer)) = binding.and_then(|binding| {
+                super::codec::WebSocketOffer::parse(&method, &headers).map(|offer| (binding, offer))
+            }) else {
+                let scheme = if method == Method::CONNECT {
+                    Scheme::Https
+                } else {
+                    fallback_scheme
+                };
+                let mut log = AccessLogBuilder::new(peer)
+                    .method(method.as_str())
+                    .scheme(scheme_name(scheme))
+                    .host(headers.host().unwrap_or(""))
+                    .path(request_target_for_log(&target, app.settings.log_queries))
+                    .apply_flow_context(flow_context.as_ref(), method.as_str())
+                    .decision("ERROR")
+                    .error_reason("upgrade_unsupported");
+                if let Some(client) =
+                    snapshot.request_client(peer.ip(), client_session.client_name().as_deref())
+                {
+                    log = log.client(client.name.as_ref());
+                }
+                respond_with_access_log(
+                    reader.get_mut(),
+                    StatusCode::NOT_IMPLEMENTED,
+                    None,
+                    b"HTTP/1.1 Upgrade is not supported by ExfilGuard\r\n",
+                    None,
+                    response_timeout,
+                    (request_line_bytes + header_bytes) as u64,
+                    header_start.elapsed(),
+                    log,
+                )
+                .await?;
+                break;
             };
-            let mut log = AccessLogBuilder::new(peer)
-                .method(method.as_str())
-                .scheme(scheme_name(scheme))
-                .host(headers.host().unwrap_or(""))
-                .path(request_target_for_log(&target, app.settings.log_queries))
-                .apply_flow_context(flow_context.as_ref(), method.as_str())
-                .decision("ERROR")
-                .error_reason("upgrade_unsupported");
-            if let Some(client) =
-                snapshot.request_client(peer.ip(), client_session.client_name().as_deref())
-            {
-                log = log.client(client.name.as_ref());
-            }
-            respond_with_access_log(
-                reader.get_mut(),
-                StatusCode::NOT_IMPLEMENTED,
-                None,
-                b"HTTP/1.1 Upgrade is not supported by ExfilGuard\r\n",
-                None,
-                response_timeout,
-                (request_line_bytes + header_bytes) as u64,
-                header_start.elapsed(),
-                log,
-            )
-            .await?;
-            break;
-        }
+            RequestTransport::WebSocket { binding, offer }
+        } else {
+            RequestTransport::Http(binding)
+        };
 
         if allow_connect && method == Method::CONNECT {
             let request_bytes = request_line_bytes + header_bytes;
@@ -237,6 +241,7 @@ where
         let start = Instant::now();
 
         let ctx = RequestContext {
+            transport,
             method,
             target,
             headers,
@@ -255,7 +260,6 @@ where
             app,
             &mut upstream_pool,
             ctx,
-            binding,
             flow_context.as_ref(),
         )
         .await?

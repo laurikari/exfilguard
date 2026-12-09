@@ -379,7 +379,11 @@ in both directions and the endpoint enforces operation-level permissions.
 
 The connection counts against the client's connection limit and uses
 `connect_tunnel_idle_timeout` and `connect_tunnel_max_lifetime`. A successful
-policy reload or delegated policy expiry closes it. The opening access record
+policy reload or delegated policy expiry closes it. The maximum lifetime runs
+from the end of the downstream TLS handshake. If the policy changes during
+the opening exchange, the proxy returns 503. If delegated authorization
+expires, it returns 403. Revoking the client identity or interrupting a
+response already in progress closes the connection immediately. The opening access record
 contains the request authority and follows `log_queries`. A closure event with
 the same request ID records elapsed time, bytes in both directions, and the
 close reason. Message contents and API keys are excluded from these events.

@@ -4,7 +4,6 @@ mod handler;
 mod parse;
 mod respond;
 mod websocket;
-pub(super) use websocket::valid_websocket_headers;
 
 use std::time::Instant;
 
@@ -14,7 +13,7 @@ use crate::config::Scheme;
 
 use super::codec::Http1HeaderAccumulator;
 
-pub use parse::handle_non_connect;
+pub(super) use parse::handle_non_connect;
 pub use respond::{respond_with_access_log, shutdown_stream};
 
 pub enum ClientDisposition {
@@ -22,7 +21,25 @@ pub enum ClientDisposition {
     Close,
 }
 
-pub struct RequestContext {
+pub(super) enum RequestTransport<'a> {
+    Http(Option<&'a crate::proxy::connect::ResolvedTarget>),
+    WebSocket {
+        binding: &'a crate::proxy::connect::ResolvedTarget,
+        offer: super::codec::WebSocketOffer,
+    },
+}
+
+impl RequestTransport<'_> {
+    fn binding(&self) -> Option<&crate::proxy::connect::ResolvedTarget> {
+        match self {
+            Self::Http(binding) => *binding,
+            Self::WebSocket { binding, .. } => Some(binding),
+        }
+    }
+}
+
+pub(super) struct RequestContext<'a> {
+    pub transport: RequestTransport<'a>,
     pub method: Method,
     pub target: String,
     pub headers: Http1HeaderAccumulator,
@@ -35,7 +52,7 @@ pub struct RequestContext {
     pub client_name: Option<std::sync::Arc<str>>,
 }
 
-impl RequestContext {
+impl RequestContext<'_> {
     pub fn total_request_bytes(&self) -> u64 {
         (self.request_line_bytes + self.header_bytes) as u64
     }
@@ -330,6 +347,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         headers.push_line("\r\n")?;
         let header_bytes = headers.total_bytes();
         let ctx = RequestContext {
+            transport: RequestTransport::Http(None),
             method: Method::GET,
             target: "/".to_string(),
             headers,
@@ -343,8 +361,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         };
 
         let result =
-            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None, None)
-                .await?;
+            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None).await?;
         assert!(matches!(result, ClientDisposition::Close));
 
         drop(reader);
@@ -373,6 +390,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         headers.push_line("\r\n")?;
         let header_bytes = headers.total_bytes();
         let ctx = RequestContext {
+            transport: RequestTransport::Http(None),
             method: Method::POST,
             target: "/".to_string(),
             headers,
@@ -386,8 +404,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         };
 
         let result =
-            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None, None)
-                .await?;
+            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None).await?;
         assert!(matches!(result, ClientDisposition::Close));
 
         drop(reader);
@@ -415,6 +432,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         headers.push_line("\r\n")?;
         let header_bytes = headers.total_bytes();
         let ctx = RequestContext {
+            transport: RequestTransport::Http(None),
             method: Method::POST,
             target: "/".to_string(),
             headers,
@@ -428,8 +446,7 @@ url_pattern = "https://*.example.test:{port}/safe"
         };
 
         let result =
-            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None, None)
-                .await?;
+            handle_non_connect(&mut reader, peer, &app, &mut upstream_pool, ctx, None).await?;
         assert!(matches!(result, ClientDisposition::Close));
 
         drop(reader);

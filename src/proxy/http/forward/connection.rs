@@ -245,9 +245,11 @@ where
     }
     let mut bytes_to_client = informational_bytes.saturating_add(encoded_head.len() as u64);
 
-    let (relay_result, relayed_bytes) = {
-        let mut response_body_writer = CountingWriter::new(client_reader.get_mut());
-        let result = cache_state
+    let mut relayed_bytes = 0;
+    let relay_result = {
+        let mut response_body_writer =
+            CountingWriter::new(client_reader.get_mut(), &mut relayed_bytes);
+        cache_state
             .relay_body(
                 &mut upstream_reader,
                 &mut response_body_writer,
@@ -259,8 +261,7 @@ where
                 peer,
                 request,
             )
-            .await;
-        (result, response_body_writer.bytes_written())
+            .await
     };
     let (body_bytes, cache_store) = match relay_result {
         Ok(result) => result,

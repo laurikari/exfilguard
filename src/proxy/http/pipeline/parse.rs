@@ -7,7 +7,6 @@ use tracing::warn;
 use crate::logging::AccessLogBuilder;
 use crate::proxy::{
     AppContext,
-    connect::ResolvedTarget,
     forward_error::MisdirectedRequest,
     forward_limits::AllowLogTracker,
     policy_eval::PolicyLogConfig,
@@ -17,18 +16,17 @@ use crate::proxy::{
 
 use super::handler::Http1RequestHandler;
 use super::respond::respond_with_access_log;
-use super::{ClientDisposition, RequestContext};
+use super::{ClientDisposition, RequestContext, RequestTransport};
 
 use super::super::body::BodyPlan;
 use super::super::upstream::UpstreamPool;
 
-pub async fn handle_non_connect<S>(
+pub(in crate::proxy::http) async fn handle_non_connect<S>(
     reader: &mut BufReader<S>,
     peer: SocketAddr,
     app: &AppContext,
     upstream_pool: &mut UpstreamPool,
-    ctx: RequestContext,
-    connect_binding: Option<&ResolvedTarget>,
+    ctx: RequestContext<'_>,
     flow_context: Option<&RequestFlowContext>,
 ) -> Result<ClientDisposition>
 where
@@ -36,6 +34,7 @@ where
 {
     let total_request_bytes = ctx.total_request_bytes();
     let RequestContext {
+        transport,
         method,
         target,
         headers,
@@ -124,7 +123,7 @@ where
     let parsed_result =
         parse_http1_request(method.clone(), &target, headers.host(), fallback_scheme).and_then(
             |parsed| {
-                if let Some(binding) = connect_binding {
+                if let Some(binding) = transport.binding() {
                     let host = headers
                         .host()
                         .ok_or_else(|| anyhow!("request missing Host header"))?;
@@ -181,17 +180,17 @@ where
     if let Some(flow_context) = flow_context {
         parsed.set_flow_context(flow_context.clone());
     }
-    if headers.requests_upgrade() {
+    if matches!(transport, RequestTransport::WebSocket { .. }) {
         parsed.scheme = crate::config::Scheme::Wss;
     }
     parsed.client_name = client_name;
     let policy_authorization_token = authorization_token.clone();
     let log_tracker = AllowLogTracker::new(total_request_bytes, start);
     let mut handler = Http1RequestHandler {
+        transport: &transport,
         reader,
         upstream_pool,
         app,
-        connect_binding,
         headers,
         body_plan,
         log_tracker,

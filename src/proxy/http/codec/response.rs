@@ -16,12 +16,14 @@ use super::line::read_line_with_timeout;
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectionOverride {
     Close,
+    WebSocket,
 }
 
 impl ConnectionOverride {
-    pub fn as_str(&self) -> &str {
+    fn wire_headers(self) -> &'static [u8] {
         match self {
-            ConnectionOverride::Close => "close",
+            Self::Close => b"Connection: close\r\n",
+            Self::WebSocket => b"Connection: Upgrade\r\nUpgrade: websocket\r\n",
         }
     }
 }
@@ -153,9 +155,7 @@ impl Http1ResponseHead {
         }
 
         if let Some(connection) = override_connection {
-            buffer.extend_from_slice(b"Connection: ");
-            buffer.extend_from_slice(connection.as_str().as_bytes());
-            buffer.extend_from_slice(b"\r\n");
+            buffer.extend_from_slice(connection.wire_headers());
         }
 
         buffer.extend_from_slice(b"\r\n");
@@ -276,9 +276,7 @@ pub(crate) fn encode_cached_http1_response(
     }
 
     if let Some(connection) = override_connection {
-        buffer.extend_from_slice(b"Connection: ");
-        buffer.extend_from_slice(connection.as_str().as_bytes());
-        buffer.extend_from_slice(b"\r\n");
+        buffer.extend_from_slice(connection.wire_headers());
     }
 
     buffer.extend_from_slice(b"\r\n");

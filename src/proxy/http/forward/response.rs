@@ -8,7 +8,7 @@ use tokio::time::timeout;
 
 use crate::io_util::{PayloadCopy, write_all_with_timeout};
 use crate::proxy::forward_error::{InformationalResponseStarted, RequestTimeout};
-use crate::proxy::forward_limits::HeaderBudget;
+use crate::proxy::forward_limits::{HeaderBudget, ResponseProgress};
 use crate::util::timeout_with_context;
 
 use super::super::body::{relay_chunked_body, relay_unframed_body};
@@ -29,6 +29,11 @@ pub(crate) struct ResponseRelayStats {
     pub had_trailers: bool,
 }
 
+pub(super) enum ResponseMode<'a> {
+    Http,
+    WebSocket(&'a ResponseProgress),
+}
+
 pub(super) async fn read_final_response_head<S, C>(
     upstream_reader: &mut BufReader<S>,
     client: &mut C,
@@ -46,18 +51,18 @@ where
         timeouts,
         upstream_peer,
         max_header_bytes,
-        false,
+        ResponseMode::Http,
     )
     .await
 }
 
-pub(crate) async fn read_response_head<S, C>(
+pub(super) async fn read_response_head<S, C>(
     upstream_reader: &mut BufReader<S>,
     client: &mut C,
     timeouts: &ForwardTimeouts,
     upstream_peer: SocketAddr,
     max_header_bytes: usize,
-    websocket: bool,
+    mode: ResponseMode<'_>,
 ) -> Result<(Http1ResponseHead, u64)>
 where
     S: AsyncRead + Unpin,
@@ -86,7 +91,7 @@ where
             .await?;
 
             if head.status == StatusCode::SWITCHING_PROTOCOLS {
-                if websocket {
+                if matches!(mode, ResponseMode::WebSocket(_)) {
                     return Ok(head);
                 }
                 bail!("upstream attempted protocol upgrade (101 Switching Protocols)");
@@ -99,6 +104,9 @@ where
                 let encoded = head.encode(ResponseBodyPlan::Empty, None);
                 // A failed write may have sent a prefix, which also forbids retry.
                 informational_started = true;
+                if let ResponseMode::WebSocket(progress) = mode {
+                    progress.mark_started(head.status, informational_bytes);
+                }
                 write_all_with_timeout(
                     client,
                     &encoded,
@@ -112,6 +120,9 @@ where
                     "flushing informational response to client",
                 )
                 .await?;
+                if let ResponseMode::WebSocket(progress) = mode {
+                    progress.add_bytes(encoded.len() as u64);
+                }
                 informational_bytes = informational_bytes.saturating_add(encoded.len() as u64);
                 continue;
             }

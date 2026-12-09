@@ -8,7 +8,7 @@ use crate::proxy::request::ParsedRequest;
 use crate::util::timeout_with_context;
 
 use super::super::body::BodyPlan;
-use super::super::codec::Http1HeaderAccumulator;
+use super::super::codec::{Http1HeaderAccumulator, Http1HeaderLine};
 
 pub(crate) fn build_upstream_request(
     request: &ParsedRequest,
@@ -16,6 +16,18 @@ pub(crate) fn build_upstream_request(
     request_close: bool,
     body_plan: &BodyPlan,
     expect_continue: bool,
+) -> Vec<u8> {
+    let fields = headers
+        .forward_headers()
+        .filter(|h| !expect_continue || h.lower_name() != "expect");
+    encode_request_head(request, fields, request_close, body_plan)
+}
+
+pub(super) fn encode_request_head<'a>(
+    request: &ParsedRequest,
+    fields: impl Iterator<Item = &'a Http1HeaderLine>,
+    request_close: bool,
+    body_plan: &BodyPlan,
 ) -> Vec<u8> {
     let mut buffer = Vec::with_capacity(256);
     buffer.extend_from_slice(request.method.as_str().as_bytes());
@@ -27,17 +39,7 @@ pub(crate) fn build_upstream_request(
     buffer.extend_from_slice(request.authority_host().as_bytes());
     buffer.extend_from_slice(b"\r\n");
 
-    let websocket = request.scheme == crate::config::Scheme::Wss;
-    if websocket {
-        buffer.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: websocket\r\n");
-    }
-    for header in headers.forward_headers() {
-        if websocket && header.lower_name() == "sec-websocket-extensions" {
-            continue;
-        }
-        if expect_continue && header.lower_name() == "expect" {
-            continue;
-        }
+    for header in fields {
         buffer.extend_from_slice(header.name_text().as_bytes());
         buffer.extend_from_slice(b": ");
         buffer.extend_from_slice(header.value_bytes());
