@@ -723,20 +723,21 @@ proxy server certificate files.
 
 ## Some protocol features stay out of scope
 
-ExfilGuard does not currently support some protocol features, including
-HTTP/1.0 and upgrade-style flows such as WebSocket over HTTP/1.1.
+ExfilGuard does not support HTTP/1.0 or general protocol upgrades.
 
 HTTP/2 server push is unsupported and disabled in the initial upstream
 handshake. ExfilGuard does not consume or forward pushed responses, so accepting
 push promises would retain unprocessed stream state. The `h2` library rejects
 upstreams that send promises despite this setting with a protocol error.
 
-Supporting protocol upgrades would require separate policy, connection-lifetime,
-and forwarding behavior. `proxy::http::dispatch::serve_http_loop` rejects HTTP/1.1
-requests containing an `Upgrade` header or an `upgrade` connection token with
-501 and closes the client connection. This check runs before policy evaluation
-or forwarding, after client authentication. Access logs identify the failure as
-`upgrade_unsupported`. Established CONNECT tunnels remain opaque.
+By default, the HTTP/1.1 dispatcher rejects requests containing an `Upgrade`
+header or an `upgrade` connection token with `501 upgrade_unsupported` after
+client authentication. The [WebSocket opt-in](policies.md#websocket-handshakes-inside-inspected-tls)
+applies only to handshakes inside TLS inspection. It takes a dedicated upstream
+connection outside the pool and cache, and switches protocols only after a
+valid origin `101`. It pins the policy snapshot used for authorization and
+closes the relay on policy reload. Frames are opaque to HTTP policy, as are
+the bytes carried by raw CONNECT tunnels.
 
 Inspected live forwarding also preserves the HTTP version across the client
 and upstream legs instead of translating between HTTP/1.1 and HTTP/2. The
@@ -746,56 +747,6 @@ upstream and fails rather than translating if that version is unavailable.
 This limits semantic changes and protocol-conversion attack surface. The opt-in
 response cache remains protocol-neutral because a cache hit has no live
 upstream leg to translate.
-
-### Proposal: authorize WebSocket handshakes inside inspected TLS
-
-[Issue #9](https://github.com/laurikari/exfilguard/issues/9) proposes an opt-in
-for endpoints that need WebSockets while retaining HTTP authorization and
-auditing for the opening handshake. The behavior described above still applies
-today.
-
-**Admission.** Add a default-off opt-in on local HTTPS inspection `ALLOW`
-rules. Only a bodyless HTTP/1.1 WebSocket `GET` inside a bumped TLS session can
-qualify. Preserve the current post-authentication `501 upgrade_unsupported`
-path for clients without any assigned opt-in rule. For opted-in candidates,
-run the existing CONNECT authority binding and ordered HTTP policy checks.
-Require the winning rule to opt in: a normal `ALLOW` still returns `501`,
-and a later opted-in rule cannot override an earlier matching rule. Preserve
-normal policy denials and existing authentication failures. Plain HTTP
-upgrades, nested CONNECT, HTTP/2 Extended CONNECT and delegated authorization
-clients stay outside the opt-in. Never fall back to a raw tunnel.
-
-**Handshake and handoff.** Use a dedicated, non-pooled HTTP/1.1 connection to
-the bound origin, with the existing upstream TLS certificate and name
-verification. Bypass cache lookup and storage. Validate the RFC 6455 request
-fields, retain ordinary header sanitization, and construct only the required
-hop-by-hop upgrade fields on the upstream leg. Forward a selected subprotocol
-only if the client offered it; do not negotiate extensions in the first
-version. Validate the origin's `101`, including its upgrade fields, lack of
-body framing, and the `Sec-WebSocket-Accept` for this request, before writing
-`101` to the client. Ordinary non-`101` final responses use normal response
-framing and close the connection without switching protocols. An invalid or
-unsolicited `101` fails closed. Reject client data already buffered before the
-switch; preserve origin bytes read ahead with the valid `101`. Once the switch
-has started, errors close both legs without writing another HTTP response.
-
-**Lifetime and auditing.** After the handshake, relay the byte stream between
-the two TLS legs. HTTP policy authorizes only the handshake; WebSocket frames
-are neither parsed nor inspected by that policy. Retain the existing client
-connection limit and identity invalidation. Reuse the bidirectional CONNECT
-idle timeout and require a finite `connect_tunnel_max_lifetime` for the
-opt-in. Tie handshake authorization and relay to the policy snapshot that
-allowed the request: abandon the switch if a replacement is observed before
-committing `101`, and close active relays on every successful policy reload.
-This intentionally reconnects clients even if a reload leaves their rule
-unchanged. A failed reload that keeps the old snapshot does not close them.
-Keep normal handshake attribution and query logging settings; record relay
-duration, byte counts and close reason without logging handshake secrets or
-frame contents.
-
-The minimum regression coverage would retain the current rejection cases and
-add a bumped handshake and round trip under an opted-in rule, rejection under
-an ordinary allow or an invalid origin `101`, and closure on policy reload.
 
 ## HTTP/2 uses request-idle connection timeouts
 

@@ -130,6 +130,7 @@ async fn inspected_upgrade_is_rejected_before_cache_or_upstream_request() -> Res
     let mut fixture = BumpedTlsFixture::new(
         BumpedTlsOptions::new("localhost", "allow", policy)
             .upstream_mode(UpstreamMode::DualProtocolCacheInspect)
+            .with_settings(|settings| settings.connect_tunnel_max_lifetime = 30)
             .with_cache(),
     )
     .await?;
@@ -148,7 +149,9 @@ async fn inspected_upgrade_is_rejected_before_cache_or_upstream_request() -> Res
         )
         .await?;
     let mut client = fixture.http1_client();
-    client.send(format!("GET /tls-upgrade?hidden=query HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nGET /second HTTP/1.1\r\nHost: {authority}\r\n\r\n")).await?;
+    client
+        .send(websocket_request(&authority, "/tls-upgrade?hidden=query"))
+        .await?;
     assert_upgrade_response(&read_closed_response(client.stream_mut()).await?);
     let log = upgrade_log(&logs, "/tls-upgrade").await?;
     for field in [
@@ -169,6 +172,95 @@ async fn inspected_upgrade_is_rejected_before_cache_or_upstream_request() -> Res
         "only CONNECT preflight should connect upstream"
     );
     assert_eq!(fixture.request_count(), 0);
+    fixture.shutdown().await;
+    Ok(())
+}
+
+fn websocket_request(authority: &str, path: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n"
+    )
+}
+
+#[tokio::test]
+async fn inspected_websocket_relays_frames_and_closes_on_policy_reload() -> Result<()> {
+    let logs = LogCapture::new("info").await;
+    let policy = PolicySpec::new("allow")
+        .rule(RuleSpec::allow(&["GET"], "https://localhost/socket").allow_websocket());
+    let mut fixture = BumpedTlsFixture::new(
+        BumpedTlsOptions::new("localhost", "allow", policy)
+            .upstream_mode(UpstreamMode::Http1WebSocket)
+            .with_settings(|settings| settings.connect_tunnel_max_lifetime = 30),
+    )
+    .await?;
+    let authority = format!("localhost:{}", fixture.upstream_addr().port());
+    let mut client = fixture.http1_client();
+    client
+        .send(websocket_request(&authority, "/socket"))
+        .await?;
+    let stream = client.stream_mut();
+    let head = timeout(Duration::from_secs(2), read_until_double_crlf(stream)).await??;
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert!(head.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+    let mut first = [0; 4];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut first)).await??;
+    assert_eq!(&first, b"\x81\x02hi");
+    stream
+        .write_all(&[0x89, 0x81, 1, 2, 3, 4, b'x' ^ 1])
+        .await?;
+    stream.flush().await?;
+    let mut pong = [0; 3];
+    timeout(Duration::from_secs(2), stream.read_exact(&mut pong)).await??;
+    assert_eq!(&pong, b"\x8a\x01x");
+
+    fixture.reload_policy(
+        "allow",
+        PolicySpec::new("allow").rule(RuleSpec::allow(&["GET"], "https://localhost/socket")),
+    )?;
+    assert!(
+        read_closed_response(fixture.tls_stream_mut())
+            .await?
+            .is_empty()
+    );
+    assert!(logs.text().lines().any(|line| {
+        line.contains("status=101")
+            && line.contains("effective_mode=\"bump\"")
+            && line.contains("rule=\"allow#0\"")
+    }));
+    fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspected_websocket_requires_the_winning_rule_and_a_valid_origin_handshake() -> Result<()>
+{
+    let policy = PolicySpec::new("allow")
+        .rule(RuleSpec::deny(&["GET"], "https://localhost/deny").status(403))
+        .rule(RuleSpec::allow(&["GET"], "https://localhost/ordinary"))
+        .rule(RuleSpec::allow(&["GET"], "https://localhost/**").allow_websocket());
+    let mut fixture = BumpedTlsFixture::new(
+        BumpedTlsOptions::new("localhost", "allow", policy)
+            .upstream_mode(UpstreamMode::Http1WebSocket)
+            .with_settings(|settings| settings.connect_tunnel_max_lifetime = 30),
+    )
+    .await?;
+    let authority = format!("localhost:{}", fixture.upstream_addr().port());
+    for (host, path, status, requests) in [
+        (authority.as_str(), "/deny", "403", 0),
+        (authority.as_str(), "/ordinary", "501", 0),
+        ("other.example", "/socket", "421", 0),
+        (authority.as_str(), "/bad-accept", "502", 1),
+    ] {
+        let mut client = fixture.http1_client();
+        client.send(websocket_request(host, path)).await?;
+        let response = read_closed_response(client.stream_mut()).await?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert_eq!(fixture.request_count(), requests);
+        fixture.reconnect(ClientProtocols::Http1).await?;
+    }
     fixture.shutdown().await;
     Ok(())
 }

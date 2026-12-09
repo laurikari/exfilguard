@@ -28,6 +28,7 @@ fn allow(methods: &[&str], path: &str, query_present: Option<bool>) -> Rule {
         url_pattern: Some(parse_url_pattern(&format!("https://api.example.test{path}")).unwrap()),
         query_present,
         https_mode: HttpsMode::Inspect,
+        allow_websocket: false,
         cache: None,
     }
 }

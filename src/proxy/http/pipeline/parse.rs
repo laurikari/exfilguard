@@ -46,6 +46,7 @@ where
         snapshot,
         authorization_token,
         client_name,
+        websocket_policy,
     } = ctx;
     let request_body_timeout = app.settings.request_body_idle_timeout();
     let response_header_timeout = app.settings.response_header_timeout();
@@ -200,6 +201,7 @@ where
         response_progress: Default::default(),
         parsed: &parsed,
         expect_continue,
+        websocket_policy,
     };
     request_pipeline::process_request(
         peer,

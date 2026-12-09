@@ -21,6 +21,7 @@ pub enum Decision {
         policy: Arc<str>,
         rule: Arc<str>,
         https_mode: HttpsMode,
+        allow_websocket: bool,
         cache: Option<CompiledCacheConfig>,
     },
     Deny {

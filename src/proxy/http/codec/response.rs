@@ -16,12 +16,14 @@ use super::line::read_line_with_timeout;
 #[derive(Clone, Copy)]
 pub(crate) enum ConnectionOverride {
     Close,
+    WebSocket,
 }
 
 impl ConnectionOverride {
     pub fn as_str(&self) -> &str {
         match self {
             ConnectionOverride::Close => "close",
+            ConnectionOverride::WebSocket => "Upgrade",
         }
     }
 }
@@ -153,6 +155,9 @@ impl Http1ResponseHead {
         }
 
         if let Some(connection) = override_connection {
+            if matches!(connection, ConnectionOverride::WebSocket) {
+                buffer.extend_from_slice(b"Upgrade: websocket\r\n");
+            }
             buffer.extend_from_slice(b"Connection: ");
             buffer.extend_from_slice(connection.as_str().as_bytes());
             buffer.extend_from_slice(b"\r\n");
@@ -334,7 +339,6 @@ fn parse_transfer_codings(value: &str) -> Result<Vec<String>> {
     Ok(codings)
 }
 
-#[cfg(any(test, feature = "fuzzing"))]
 pub(crate) async fn read_http1_response_head<S>(
     reader: &mut BufReader<S>,
     timeout_dur: Duration,

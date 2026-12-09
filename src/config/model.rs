@@ -72,6 +72,7 @@ pub struct Rule {
     pub url_pattern: Option<UrlPattern>,
     pub query_present: Option<bool>,
     pub https_mode: HttpsMode,
+    pub allow_websocket: bool,
     pub cache: Option<CacheConfig>,
 }
 

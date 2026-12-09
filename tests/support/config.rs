@@ -120,6 +120,9 @@ impl TestConfigBuilder {
                         toml_escape(https_mode)
                     );
                 }
+                if rule.allow_websocket {
+                    let _ = writeln!(policies_doc, "  allow_websocket = true");
+                }
                 if let Some(cache) = &rule.cache {
                     let _ = writeln!(policies_doc, "  [policy.rule.cache]");
                     if let Some(duration) = cache.force_cache_duration {
@@ -225,6 +228,7 @@ pub struct RuleSpec {
     url_pattern: Option<String>,
     query_present: Option<bool>,
     https_mode: Option<String>,
+    allow_websocket: bool,
     status: Option<u16>,
     reason: Option<String>,
     body: Option<String>,
@@ -251,6 +255,7 @@ impl RuleSpec {
             url_pattern: Some(url_pattern.into()),
             query_present: None,
             https_mode: None,
+            allow_websocket: false,
             status: None,
             reason: None,
             body: None,
@@ -269,6 +274,7 @@ impl RuleSpec {
             url_pattern: Some(url_pattern.into()),
             query_present: None,
             https_mode: None,
+            allow_websocket: false,
             status: None,
             reason: None,
             body: None,
@@ -283,6 +289,11 @@ impl RuleSpec {
 
     pub fn https_mode(mut self, https_mode: &str) -> Self {
         self.https_mode = Some(https_mode.to_string());
+        self
+    }
+
+    pub fn allow_websocket(mut self) -> Self {
+        self.allow_websocket = true;
         self
     }
 

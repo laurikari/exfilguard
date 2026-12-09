@@ -55,6 +55,8 @@ where
     pub(super) response_progress: ResponseProgress,
     pub(super) parsed: &'a ParsedRequest,
     pub(super) expect_continue: bool,
+    pub(super) websocket_policy:
+        Option<tokio::sync::watch::Receiver<crate::policy::matcher::PolicySnapshot>>,
 }
 
 #[async_trait]
@@ -66,6 +68,9 @@ where
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'_>) -> Result<Self::Output> {
         let policy_eval::AllowOutcome { decision, log } = outcome;
+        if let Some(policies) = self.websocket_policy.take() {
+            return super::websocket::forward(self, decision, log, policies).await;
+        }
 
         let deadline = self.request_deadline;
         let progress = self.response_progress.clone();

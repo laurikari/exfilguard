@@ -167,6 +167,7 @@ fn load_policies(path: &Path, dir: Option<&Path>) -> Result<Vec<Policy>> {
                 url_pattern,
                 query_present: rule.query_present,
                 https_mode,
+                allow_websocket: rule.allow_websocket,
                 cache: rule.cache.map(|c| CacheConfig {
                     force_cache_duration: c.force_cache_duration,
                 }),
@@ -497,6 +498,8 @@ struct RawRule {
     body: Option<String>,
     #[serde(default)]
     https_mode: Option<String>,
+    #[serde(default)]
+    allow_websocket: bool,
     #[serde(default)]
     cache: Option<RawCacheConfig>,
 }

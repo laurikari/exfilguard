@@ -629,6 +629,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "async-trait",
+ "aws-lc-rs",
  "base64",
  "bcrypt",
  "blake3",

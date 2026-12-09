@@ -17,6 +17,31 @@ pub(crate) fn build_upstream_request(
     body_plan: &BodyPlan,
     expect_continue: bool,
 ) -> Vec<u8> {
+    build_request(
+        request,
+        headers,
+        request_close,
+        body_plan,
+        expect_continue,
+        false,
+    )
+}
+
+pub(in crate::proxy::http) fn build_websocket_request(
+    request: &ParsedRequest,
+    headers: &Http1HeaderAccumulator,
+) -> Vec<u8> {
+    build_request(request, headers, false, &BodyPlan::Empty, false, true)
+}
+
+fn build_request(
+    request: &ParsedRequest,
+    headers: &Http1HeaderAccumulator,
+    request_close: bool,
+    body_plan: &BodyPlan,
+    expect_continue: bool,
+    websocket: bool,
+) -> Vec<u8> {
     let mut buffer = Vec::with_capacity(256);
     buffer.extend_from_slice(request.method.as_str().as_bytes());
     buffer.extend_from_slice(b" ");
@@ -28,7 +53,9 @@ pub(crate) fn build_upstream_request(
     buffer.extend_from_slice(b"\r\n");
 
     for header in headers.forward_headers() {
-        if expect_continue && header.lower_name() == "expect" {
+        if (expect_continue && header.lower_name() == "expect")
+            || (websocket && header.lower_name() == "sec-websocket-extensions")
+        {
             continue;
         }
         buffer.extend_from_slice(header.name_text().as_bytes());
@@ -39,6 +66,8 @@ pub(crate) fn build_upstream_request(
 
     if request_close {
         buffer.extend_from_slice(b"Connection: close\r\n");
+    } else if websocket {
+        buffer.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: websocket\r\n");
     }
 
     match body_plan {
