@@ -79,6 +79,13 @@ where
                     CacheEvaluation::Bypass => Some("bypass"),
                 };
 
+                crate::proxy::request_audit::require(
+                    self.app.request_audit.as_deref(),
+                    self.parsed,
+                    &decision.client,
+                    log.request_id(),
+                )
+                .await?;
                 let result = forward_request(self, &decision).await?;
                 Ok(AllowedRequestResult::Forwarded {
                     result,

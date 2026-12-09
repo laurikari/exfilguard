@@ -749,6 +749,39 @@ JSON logs use JSON escaping; display handling belongs to the JSON log viewer.
 Rejected CONNECT targets are omitted from warning and access logs. These events
 retain the peer and a fixed rejection reason, without logging the malformed target.
 
+### Required request audit acknowledgement
+
+The optional `request_audit` section requires a durable receipt before this proxy
+sends an HTTP request to an origin:
+
+```toml
+[request_audit]
+socket = "/run/exfilguard-audit/requests.sock"
+peer_uid = 1001
+```
+
+Use an absolute Unix socket path in a directory controlled by the operator.
+`peer_uid` is the audit listener's UID as seen by ExfilGuard. The audit listener
+should also restrict who can connect. For each admitted request ExfilGuard opens
+a connection and sends one JSON line with `request_id`, `client`, `method`,
+`scheme`, `authority`, and `raw_path_and_query`. The authority is validated and
+the raw target includes the query (even an empty `?`) regardless of
+`log_queries`. The record includes no request headers, proxy credentials, or
+body; the URL itself can contain sensitive query values.
+
+After durably storing the record, the listener replies with `COMMITTED ` followed
+by the exact request ID and a newline. ExfilGuard checks the peer UID and waits
+up to two seconds for a matching receipt. A connection error, timeout, invalid
+receipt, or more than 64 concurrent pending receipts fails closed with `503`.
+The existing total request deadline also applies. ExfilGuard does not retry
+audit submissions. A receipt authorizes
+the existing forwarding operation, including its ordinary stale-connection
+retry, and does not prove that the origin received the request.
+
+Policy denials and cache hits do not go to the audit listener. HTTPS CONNECT
+inspection can still perform transport preflight; opaque CONNECT tunnels are
+denied in this mode because their URLs cannot be inspected.
+
 ---
 
 ## Timeout Settings

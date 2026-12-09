@@ -41,6 +41,7 @@ fn default_test_settings(listen: SocketAddr, dirs: &TestDirs) -> Settings {
         policies: dirs.policies_path.clone(),
         policies_dir: None,
         authorization: None,
+        request_audit: None,
         log: LogFormat::Text,
         leaf_ttl: 3_600,
         leaf_cache_capacity: 512,

@@ -7,6 +7,7 @@ use crate::authorization::FinalizationRejection;
 use crate::proxy::{
     http::{BodyTooLarge, InvalidRequestBody},
     policy_eval::RequestLogContext,
+    request_audit::AuditUnavailable,
     resolver::PrivateAddressError,
 };
 
@@ -146,6 +147,7 @@ pub enum ForwardErrorKind<'a> {
     RequestTimeout,
     ClientBodyIdleTimeout,
     CredentialPreparationFailed,
+    AuditUnavailable,
     CredentialRequestRejected(&'a CredentialRequestRejected),
     InvalidRequestBody(&'a InvalidRequestBody),
     BodyTooLarge(&'a BodyTooLarge),
@@ -163,6 +165,7 @@ impl ForwardErrorKind<'_> {
             Self::RequestTimeout => "request_timeout",
             Self::ClientBodyIdleTimeout => "request_body_timeout",
             Self::CredentialPreparationFailed => "credential_preparation_failed",
+            Self::AuditUnavailable => "request_audit_unavailable",
             Self::CredentialRequestRejected(_) => "credential_request_rejected",
             Self::InvalidRequestBody(_) => "invalid_request_body",
             Self::BodyTooLarge(_) => "body_too_large",
@@ -185,6 +188,8 @@ pub fn classify_forward_error(err: &Error) -> ForwardErrorKind<'_> {
         ForwardErrorKind::ClientBodyIdleTimeout
     } else if err.downcast_ref::<CredentialPreparationFailed>().is_some() {
         ForwardErrorKind::CredentialPreparationFailed
+    } else if err.is::<AuditUnavailable>() {
+        ForwardErrorKind::AuditUnavailable
     } else if let Some(rejected) = err.downcast_ref::<CredentialRequestRejected>() {
         ForwardErrorKind::CredentialRequestRejected(rejected)
     } else if let Some(invalid) = err.downcast_ref::<InvalidRequestBody>() {
@@ -364,7 +369,7 @@ pub fn log_forward_error(kind: &ForwardErrorKind<'_>, log: &RequestLogContext<'_
             error = %err,
             "upstream request failed"
         ),
-        ForwardErrorKind::BodyTooLarge(_) => {}
+        ForwardErrorKind::BodyTooLarge(_) | ForwardErrorKind::AuditUnavailable => {}
     }
 }
 
