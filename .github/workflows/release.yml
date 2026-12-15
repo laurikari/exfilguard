@@ -11,7 +11,7 @@ on:
         required: false
         default: 'false'
       publish_pages:
-        description: 'Publish GitHub Pages site (true) or skip (false)'
+        description: 'Publish Pages and APT (uses the existing release when publish_release is false)'
         required: false
         default: 'false'
 
@@ -21,6 +21,8 @@ permissions:
 
 jobs:
   build:
+    # A Pages-only retry must publish the same packages as the GitHub release.
+    if: inputs.publish_pages != 'true' || inputs.publish_release == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -74,9 +76,11 @@ jobs:
   publish-apt:
     needs: build
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || inputs.publish_pages == 'true'
+    if: >-
+      ${{ !cancelled() && !failure() &&
+      (github.event_name == 'push' || inputs.publish_pages == 'true') }}
     env:
-      PUBLISH_PAGES: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') || inputs.publish_pages == 'true' }}
+      SIGNING_SUBKEY: C8915667B62739FA0BE2750737EA752277B596E0
     steps:
       - uses: actions/checkout@v4
 
@@ -92,22 +96,32 @@ jobs:
         run: mkdocs build
 
       - name: Install dpkg-scanpackages
-        if: env.PUBLISH_PAGES == 'true'
         run: sudo apt-get update && sudo apt-get install -y dpkg-dev
 
-      - name: Import GPG key
-        if: env.PUBLISH_PAGES == 'true'
-        uses: crazy-max/ghaction-import-gpg@v6
-        with:
-          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
-          passphrase: ${{ secrets.GPG_PASSPHRASE }}
-
       - name: Download .deb artifact
+        if: needs.build.result == 'success'
         uses: actions/download-artifact@v4
         with:
           pattern: deb-package-*
           path: deb-package
           merge-multiple: true
+
+      - name: Download published packages for a Pages-only retry
+        if: needs.build.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          for arch in amd64 arm64; do
+            gh release download "v$version" --dir deb-package --pattern "exfilguard_${version}-*_${arch}.deb"
+          done
+
+      - name: Import GPG key
+        uses: crazy-max/ghaction-import-gpg@v6
+        with:
+          fingerprint: ${{ env.SIGNING_SUBKEY }}
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
       - name: Prepare GitHub Pages content
         run: |
@@ -153,14 +167,13 @@ jobs:
           } >> Release
 
           # Sign the Release file
-          gpg --armor --detach-sign -o Release.gpg Release
-          gpg --armor --clearsign -o InRelease Release
+          gpg --local-user "${SIGNING_SUBKEY}!" --armor --detach-sign -o Release.gpg Release
+          gpg --local-user "${SIGNING_SUBKEY}!" --armor --clearsign -o InRelease Release
 
           # Export public key for users to download
-          gpg --armor --export > exfilguard.gpg
+          gpg --armor --export "$SIGNING_SUBKEY" > exfilguard.gpg
 
       - name: Deploy to GitHub Pages
-        if: env.PUBLISH_PAGES == 'true'
         uses: peaceiris/actions-gh-pages@v3
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
