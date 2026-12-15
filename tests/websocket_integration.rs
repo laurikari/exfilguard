@@ -440,11 +440,17 @@ async fn websocket_expiry_denies_a_late_switch_but_allows_http_to_finish() -> Re
     let logs = LogCapture::new("info").await;
     let fixture = Fixture::new(0).await?;
     let mut tls = fixture.offer(Delegated, "/opening/late").await?;
-    expect_status(&mut tls, 103).await?;
+    let hints = expect_status(&mut tls, 103).await?;
     advance_clock(122).await;
-    expect_status(&mut tls, 403).await?;
-    logs.wait_for_line(&["status=403", "error_reason=\"authorization_expired\""])
+    let denial = expect_status(&mut tls, 403).await?;
+    let body = read_tunnel_tail(&mut tls).await?;
+    let record = logs
+        .wait_for_line(&["status=403", "error_reason=\"authorization_expired\""])
         .await?;
+    assert_eq!(
+        log_field_value(&record, "bytes_out"),
+        Some((hints.len() + denial.len() + body.len()).to_string())
+    );
 
     let mut tls = fixture.offer(Delegated, "/opening/slow").await?;
     let head = expect_status(&mut tls, 401).await?;

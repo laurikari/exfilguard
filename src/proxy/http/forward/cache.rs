@@ -181,7 +181,7 @@ fn strip_hop_by_hop_response_headers(headers: &mut http::HeaderMap) {
 impl CacheWriteState {
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn relay_body<S, C>(
-        self,
+        mut self,
         upstream_reader: &mut BufReader<S>,
         client: &mut C,
         response_body_plan: ResponseBodyPlan,
@@ -191,124 +191,73 @@ impl CacheWriteState {
         max_response_trailer_bytes: usize,
         peer: SocketAddr,
         request: &ParsedRequest,
-    ) -> Result<(u64, CacheStoreResult)>
+    ) -> Result<CacheStoreResult>
     where
         S: AsyncRead + Unpin,
         C: AsyncWrite + Unpin,
     {
-        match self {
-            CacheWriteState::Bypass => {
-                let bytes = relay_body(
-                    upstream_reader,
-                    client,
-                    None,
-                    response_body_plan,
-                    timeouts,
-                    upstream_peer,
-                    total_deadline,
-                    max_response_trailer_bytes,
-                )
-                .await?;
-                Ok((bytes.bytes, CacheStoreResult::Bypassed))
+        let mut copy = match &mut self {
+            CacheWriteState::Store(ctx) => Some(PayloadCopy::best_effort(&mut ctx.writer)),
+            _ => None,
+        };
+        let had_trailers = relay_body(
+            upstream_reader,
+            client,
+            copy.as_mut(),
+            response_body_plan,
+            timeouts,
+            upstream_peer,
+            total_deadline,
+            max_response_trailer_bytes,
+        )
+        .await?;
+        let cache_error = copy.and_then(|mut copy| copy.take_error());
+        let CacheStoreContext {
+            mut writer,
+            plan,
+            status,
+        } = match self {
+            CacheWriteState::Bypass => return Ok(CacheStoreResult::Bypassed),
+            CacheWriteState::Skip => return Ok(CacheStoreResult::Skipped),
+            CacheWriteState::Store(ctx) => *ctx,
+        };
+        if let Some(err) = &cache_error {
+            warn!(peer = %peer, host = %request.host, error = %err, "cache write failed");
+            crate::metrics::record_cache_store_error();
+        }
+        if cache_error.is_some() || had_trailers {
+            writer.discard_in_background();
+            return Ok(CacheStoreResult::Skipped);
+        }
+
+        let CacheStorePlan {
+            mut response_headers,
+            timing,
+            ..
+        } = plan;
+        strip_hop_by_hop_response_headers(&mut response_headers);
+        if matches!(response_body_plan, ResponseBodyPlan::Chunked) {
+            response_headers.remove(http::header::CONTENT_LENGTH);
+        }
+        writer.defer_cleanup();
+        let finish_result = timeout(
+            timeouts.response_io,
+            writer.finish(status, response_headers, timing),
+        )
+        .await
+        .context("timed out finalizing cache entry")
+        .and_then(|result| result);
+
+        match finish_result {
+            Ok(CacheFinishOutcome::Stored) => {
+                crate::metrics::record_cache_store();
+                Ok(CacheStoreResult::Stored)
             }
-            CacheWriteState::Skip => {
-                let bytes = relay_body(
-                    upstream_reader,
-                    client,
-                    None,
-                    response_body_plan,
-                    timeouts,
-                    upstream_peer,
-                    total_deadline,
-                    max_response_trailer_bytes,
-                )
-                .await?;
-                Ok((bytes.bytes, CacheStoreResult::Skipped))
-            }
-            CacheWriteState::Store(ctx) => {
-                let CacheStoreContext {
-                    mut writer,
-                    plan,
-                    status,
-                } = *ctx;
-                let mut best_effort = PayloadCopy::best_effort(&mut writer);
-                let bytes = relay_body(
-                    upstream_reader,
-                    client,
-                    Some(&mut best_effort),
-                    response_body_plan,
-                    timeouts,
-                    upstream_peer,
-                    total_deadline,
-                    max_response_trailer_bytes,
-                )
-                .await?;
-
-                let cache_error = best_effort.take_error();
-                let cache_failed = cache_error.is_some();
-                let discarded_for_trailers = bytes.had_trailers;
-                drop(best_effort);
-                if let Some(err) = cache_error.as_ref() {
-                    warn!(
-                        peer = %peer,
-                        host = %request.host,
-                        error = %err,
-                        "cache write failed"
-                    );
-                    crate::metrics::record_cache_store_error();
-                    writer.discard_in_background();
-                }
-                if discarded_for_trailers {
-                    writer.discard_in_background();
-                }
-
-                let CacheStorePlan {
-                    mut response_headers,
-                    timing,
-                    ..
-                } = plan;
-                strip_hop_by_hop_response_headers(&mut response_headers);
-                if matches!(response_body_plan, ResponseBodyPlan::Chunked) {
-                    response_headers.remove(http::header::CONTENT_LENGTH);
-                }
-                writer.defer_cleanup();
-                let finish_result = if cache_failed || discarded_for_trailers {
-                    Ok(CacheFinishOutcome::Skipped)
-                } else {
-                    timeout(
-                        timeouts.response_io,
-                        writer.finish(status, response_headers, timing),
-                    )
-                    .await
-                    .context("timed out finalizing cache entry")
-                    .and_then(|result| result)
-                };
-
-                let cache_store = match finish_result {
-                    Ok(outcome) => {
-                        if outcome == CacheFinishOutcome::Stored
-                            && !cache_failed
-                            && !discarded_for_trailers
-                        {
-                            crate::metrics::record_cache_store();
-                            CacheStoreResult::Stored
-                        } else {
-                            CacheStoreResult::Skipped
-                        }
-                    }
-                    Err(err) => {
-                        warn!(
-                            peer = %peer,
-                            host = %request.host,
-                            error = %err,
-                            "failed to finalize cache entry"
-                        );
-                        crate::metrics::record_cache_store_error();
-                        CacheStoreResult::Skipped
-                    }
-                };
-
-                Ok((bytes.bytes, cache_store))
+            Ok(CacheFinishOutcome::Skipped) => Ok(CacheStoreResult::Skipped),
+            Err(err) => {
+                warn!(peer = %peer, host = %request.host, error = %err, "failed to finalize cache entry");
+                crate::metrics::record_cache_store_error();
+                Ok(CacheStoreResult::Skipped)
             }
         }
     }

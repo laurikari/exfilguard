@@ -272,7 +272,8 @@ pub(super) async fn send_cached_response(
     let mut send = respond
         .send_response(response, end_stream)
         .context("failed to send cached HTTP/2 response headers")?;
-    response_progress.mark_started(status, header_bytes);
+    response_progress.mark_started(status);
+    response_progress.add_bytes(header_bytes);
     if end_stream {
         response_progress.mark_complete();
         return Ok((status, header_bytes));

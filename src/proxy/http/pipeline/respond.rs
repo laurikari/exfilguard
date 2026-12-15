@@ -35,7 +35,9 @@ where
     shutdown_stream(stream, timeout_dur).await?;
     log_builder
         .status(status)
-        .bytes(bytes_in, bytes_out as u64)
+        .bytes_in(bytes_in)
+        // The proxy may already have forwarded informational responses.
+        .add_bytes_out(bytes_out as u64)
         .elapsed(elapsed)
         .log();
     Ok(())

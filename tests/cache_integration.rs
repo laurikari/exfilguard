@@ -1100,6 +1100,7 @@ async fn test_chunked_response_with_trailers_is_not_cached() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chunked_response_cache_hit_uses_canonical_payload() -> Result<()> {
+    let logs = LogCapture::new("info").await;
     let raw_response = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Transfer-Encoding: chunked\r\n",
@@ -1153,6 +1154,17 @@ async fn chunked_response_cache_hit_uses_canonical_payload() -> Result<()> {
     assert_eq!(response_header_values(&second, "content-length"), ["15"]);
     assert!(second.ends_with("\r\n\r\ncached-response"), "{second:?}");
     assert_eq!(request_counter.load(Ordering::SeqCst), 1);
+
+    let authority = format!("authority=\"127.0.0.1:{upstream_port}\"");
+    for (decision, response) in [("ALLOW", first), ("CACHE_HIT", second)] {
+        let record = logs
+            .wait_for_line(&[&authority, &format!("decision=\"{decision}\"")])
+            .await?;
+        assert_eq!(
+            log_field_value(&record, "bytes_out"),
+            Some(response.len().to_string())
+        );
+    }
 
     harness.shutdown().await;
     upstream_task.abort();

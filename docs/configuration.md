@@ -746,6 +746,11 @@ Text log fields escape control characters, including terminal escapes, embedded
 newlines, and Unicode bidirectional controls. Ordinary Unicode text is preserved.
 JSON logs use JSON escaping; display handling belongs to the JSON log viewer.
 
+For live and cached HTTP/1 responses, `bytes_out` counts bytes accepted by the
+downstream writer, including informational responses, headers, body framing,
+and partial writes before an error or timeout. WebSocket relay bytes are
+reported separately from the opening handshake.
+
 Rejected CONNECT targets are omitted from warning and access logs. These events
 retain the peer and a fixed rejection reason, without logging the malformed target.
 

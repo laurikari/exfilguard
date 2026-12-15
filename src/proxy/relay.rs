@@ -101,7 +101,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut writer = CountingWriter::new(writer, transferred);
+    let mut writer = CountingWriter::new(writer, |n| *transferred = transferred.saturating_add(n));
     let mut buffer = [0u8; 8192];
     loop {
         let read = reader

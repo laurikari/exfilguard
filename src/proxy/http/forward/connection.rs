@@ -10,8 +10,8 @@ use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::authorization::FinalizedRequestV1;
-use crate::io_util::{CountingWriter, write_all_with_timeout};
-use crate::proxy::forward_error::{AuthorizationExpired, ResponseAlreadyStarted};
+use crate::io_util::write_all_with_timeout;
+use crate::proxy::forward_error::AuthorizationExpired;
 use crate::util::timeout_with_context;
 
 use super::cache::{CacheResponse, prepare_cache_write};
@@ -122,7 +122,7 @@ where
         finalized.client_body_wire_bytes()
     } else {
         send_continue_if_needed(
-            client_reader.get_mut(),
+            &mut response_progress.writer(client_reader.get_mut()),
             expect_continue,
             body_plan,
             timeouts.request_io,
@@ -167,9 +167,10 @@ where
     .await?;
 
     let mut upstream_reader = BufReader::new(&mut connection.stream);
-    let (mut head, informational_bytes) = read_final_response_head(
+    let mut client = response_progress.writer(client_reader.get_mut());
+    let mut head = read_final_response_head(
         &mut upstream_reader,
-        client_reader.get_mut(),
+        &mut client,
         timeouts,
         connection.peer,
         max_response_header_bytes,
@@ -229,69 +230,37 @@ where
     };
 
     let encoded_head = head.encode(response_body_plan, override_connection);
-    response_progress.mark_started(
-        head.status,
-        informational_bytes.saturating_add(encoded_head.len() as u64),
-    );
-    {
-        let client_stream = client_reader.get_mut();
-        write_all_with_timeout(
-            client_stream,
-            &encoded_head,
-            timeouts.response_io,
-            "writing response head to client",
+    response_progress.mark_started(head.status);
+    write_all_with_timeout(
+        &mut client,
+        &encoded_head,
+        timeouts.response_io,
+        "writing response head to client",
+    )
+    .await?;
+    let cache_store = cache_state
+        .relay_body(
+            &mut upstream_reader,
+            &mut client,
+            response_body_plan,
+            timeouts,
+            connection.peer,
+            request_deadline,
+            max_response_header_bytes,
+            peer,
+            request,
         )
         .await?;
-    }
-    let mut bytes_to_client = informational_bytes.saturating_add(encoded_head.len() as u64);
-
-    let mut relayed_bytes = 0;
-    let relay_result = {
-        let mut response_body_writer =
-            CountingWriter::new(client_reader.get_mut(), &mut relayed_bytes);
-        cache_state
-            .relay_body(
-                &mut upstream_reader,
-                &mut response_body_writer,
-                response_body_plan,
-                timeouts,
-                connection.peer,
-                request_deadline,
-                max_response_header_bytes,
-                peer,
-                request,
-            )
-            .await
-    };
-    let (body_bytes, cache_store) = match relay_result {
-        Ok(result) => result,
-        Err(source) => {
-            return Err(ResponseAlreadyStarted::new(
-                head.status,
-                bytes_to_client.saturating_add(relayed_bytes),
-                source,
-            )
-            .into());
-        }
-    };
-    bytes_to_client = bytes_to_client.saturating_add(body_bytes);
-    response_progress.add_bytes(body_bytes);
-
-    if let Err(source) = timeout_with_context(
+    timeout_with_context(
         timeouts.response_io,
-        client_reader.get_mut().flush(),
+        client.flush(),
         "flushing client stream",
     )
-    .await
-    {
-        return Err(ResponseAlreadyStarted::new(head.status, bytes_to_client, source).into());
-    }
-
+    .await?;
     response_progress.mark_complete();
 
     Ok((
         ForwardStats {
-            bytes_to_client,
             status: head.status,
             client_body_bytes,
             cache_store,

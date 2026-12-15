@@ -302,7 +302,8 @@ async fn relay_upstream_response(
     let mut send_body = respond
         .send_response(response_head, end_stream)
         .context("failed to send HTTP/2 response headers downstream")?;
-    response_progress.mark_started(status, response_header_bytes as u64);
+    response_progress.mark_started(status);
+    response_progress.add_bytes(response_header_bytes as u64);
 
     let mut upstream_body_bytes = 0u64;
     let mut response_body = response.into_body();

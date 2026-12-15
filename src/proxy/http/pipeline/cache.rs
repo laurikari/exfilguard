@@ -44,7 +44,7 @@ where
         .await
     {
         Ok(Http1CacheLookupOutcome::Hit(hit)) => {
-            let client_stream = handler.reader.get_mut();
+            let mut client_stream = handler.response_progress.writer(handler.reader.get_mut());
             let hit = *hit;
             let cached = hit.cached;
             let head = hit.head;
@@ -65,29 +65,25 @@ where
                 head.content_length,
                 override_connection,
             );
-            handler
-                .response_progress
-                .mark_started(cached.status, encoded_head.len() as u64);
+            handler.response_progress.mark_started(cached.status);
             write_all_with_timeout(
-                client_stream,
+                &mut client_stream,
                 &encoded_head,
                 handler.response_body_timeout,
                 "writing cached response head",
             )
             .await?;
 
-            let mut copied = 0u64;
             if !matches!(body_plan, ResponseBodyPlan::Empty) {
                 let mut file = cached.body;
-                copied = copy_n_with_write_timeout(
+                copy_n_with_write_timeout(
                     &mut file,
-                    client_stream,
+                    &mut client_stream,
                     cached.content_length,
                     handler.response_body_timeout,
                     "writing cached response body",
                 )
                 .await?;
-                handler.response_progress.add_bytes(copied);
             }
 
             timeout_with_context(
@@ -99,7 +95,7 @@ where
             handler.response_progress.mark_complete();
 
             if should_close {
-                shutdown_stream(client_stream, handler.response_body_timeout).await?;
+                shutdown_stream(&mut client_stream, handler.response_body_timeout).await?;
             }
 
             let log_builder = log
@@ -107,7 +103,10 @@ where
                 .decision("CACHE_HIT")
                 .client(decision.client.as_ref())
                 .status(cached.status)
-                .bytes(handler.log_tracker.base_bytes(), copied)
+                .bytes(
+                    handler.log_tracker.base_bytes(),
+                    handler.response_progress.bytes_to_client(),
+                )
                 .cache_lookup("hit")
                 .cache_store("bypassed");
 

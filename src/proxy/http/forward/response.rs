@@ -25,12 +25,6 @@ pub(crate) enum ResponseBodyPlan {
     UntilClose,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ResponseRelayStats {
-    pub bytes: u64,
-    pub had_trailers: bool,
-}
-
 pub(super) async fn read_final_response_head<S, C>(
     upstream_reader: &mut BufReader<S>,
     client: &mut C,
@@ -38,12 +32,11 @@ pub(super) async fn read_final_response_head<S, C>(
     upstream_peer: SocketAddr,
     max_header_bytes: usize,
     offer: Option<&WebSocketOffer>,
-) -> Result<(Http1ResponseHead, u64)>
+) -> Result<Http1ResponseHead>
 where
     S: AsyncRead + Unpin,
     C: AsyncWrite + Unpin,
 {
-    let mut informational_bytes = 0u64;
     let mut informational_started = false;
     let mut budget = HeaderBudget::new(
         max_header_bytes,
@@ -92,7 +85,6 @@ where
                     "flushing informational response to client",
                 )
                 .await?;
-                informational_bytes = informational_bytes.saturating_add(encoded.len() as u64);
                 continue;
             }
 
@@ -107,11 +99,10 @@ where
         Err(_) => Err(RequestTimeout.into()),
     };
     match result {
-        Ok(head) => Ok((head, informational_bytes)),
         Err(source) if informational_started => {
             Err(InformationalResponseStarted::new(source).into())
         }
-        Err(source) => Err(source),
+        other => other,
     }
 }
 
@@ -183,8 +174,9 @@ pub(crate) fn determine_response_body_plan(
     ResponseBodyPlan::UntilClose
 }
 
+/// Returns whether the origin sent trailers, which prevents cache storage.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn relay_body<S, C>(
+pub(super) async fn relay_body<S, C>(
     upstream: &mut BufReader<S>,
     client: &mut C,
     payload_copy: Option<&mut PayloadCopy<'_>>,
@@ -193,59 +185,42 @@ pub(crate) async fn relay_body<S, C>(
     upstream_peer: SocketAddr,
     total_deadline: Option<Instant>,
     max_response_trailer_bytes: usize,
-) -> Result<ResponseRelayStats>
+) -> Result<bool>
 where
     S: AsyncRead + Unpin,
     C: AsyncWrite + Unpin,
 {
-    match body_plan {
-        ResponseBodyPlan::Empty => Ok(ResponseRelayStats::default()),
-        ResponseBodyPlan::Fixed(length) => relay_unframed_body(
-            upstream,
-            client,
-            Some(length),
-            timeouts.response_io,
-            timeouts.response_io,
-            upstream_peer,
-            total_deadline,
-            payload_copy,
-        )
-        .await
-        .map(|bytes| ResponseRelayStats {
-            bytes,
-            had_trailers: false,
-        }),
-        ResponseBodyPlan::Chunked => relay_chunked_body(
-            upstream,
-            client,
-            payload_copy,
-            timeouts.response_io,
-            timeouts.response_io,
-            upstream_peer,
-            total_deadline,
-            max_response_trailer_bytes,
-        )
-        .await
-        .map(|stats| ResponseRelayStats {
-            bytes: stats.bytes_written,
-            had_trailers: stats.had_trailers,
-        }),
-        ResponseBodyPlan::UntilClose => relay_unframed_body(
-            upstream,
-            client,
-            None,
-            timeouts.response_io,
-            timeouts.response_io,
-            upstream_peer,
-            total_deadline,
-            payload_copy,
-        )
-        .await
-        .map(|bytes| ResponseRelayStats {
-            bytes,
-            had_trailers: false,
-        }),
-    }
+    let remaining = match body_plan {
+        ResponseBodyPlan::Empty => return Ok(false),
+        ResponseBodyPlan::Fixed(length) => Some(length),
+        ResponseBodyPlan::UntilClose => None,
+        ResponseBodyPlan::Chunked => {
+            let stats = relay_chunked_body(
+                upstream,
+                client,
+                payload_copy,
+                timeouts.response_io,
+                timeouts.response_io,
+                upstream_peer,
+                total_deadline,
+                max_response_trailer_bytes,
+            )
+            .await?;
+            return Ok(stats.had_trailers);
+        }
+    };
+    relay_unframed_body(
+        upstream,
+        client,
+        remaining,
+        timeouts.response_io,
+        timeouts.response_io,
+        upstream_peer,
+        total_deadline,
+        payload_copy,
+    )
+    .await?;
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -288,7 +263,7 @@ mod tests {
                 let mut copy = crate::io_util::PayloadCopy::best_effort(&mut cache_writer);
                 let mut upstream = BufReader::new(wire);
                 let mut client = Vec::new();
-                let stats = super::relay_body(
+                super::relay_body(
                     &mut upstream,
                     &mut client,
                     Some(&mut copy),
@@ -301,7 +276,6 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(client, wire, "{plan:?}, stall={stall}");
-                assert_eq!(stats.bytes, wire.len() as u64);
                 assert!(copy.take_error().is_some());
             }
         }
@@ -453,7 +427,7 @@ mod tests {
             response_io: Duration::from_secs(1),
         };
         let peer: SocketAddr = "127.0.0.1:8080".parse()?;
-        let (head, informational_bytes) = read_final_response_head(
+        let head = read_final_response_head(
             &mut upstream_reader,
             &mut client_stream,
             &timeouts,
@@ -463,7 +437,6 @@ mod tests {
         )
         .await?;
         assert_eq!(head.status, StatusCode::OK);
-        assert!(informational_bytes > 0);
 
         client_stream.shutdown().await?;
         let mut buf = Vec::new();
@@ -651,7 +624,7 @@ mod tests {
 
         let mut upstream_reader = BufReader::new(upstream_stream);
         let peer: SocketAddr = "127.0.0.1:8080".parse()?;
-        let (head, informational_bytes) = read_final_response_head(
+        let head = read_final_response_head(
             &mut upstream_reader,
             &mut client_stream,
             &test_timeouts(Duration::from_secs(1)),
@@ -661,7 +634,6 @@ mod tests {
         )
         .await?;
         assert_eq!(head.status, StatusCode::OK);
-        assert!(informational_bytes > 0);
 
         client_stream.shutdown().await?;
         let mut forwarded = Vec::new();
@@ -805,7 +777,7 @@ mod tests {
                 .await?;
             // Keep the origin open: accepting 204 must not wait for EOF.
             let mut upstream_reader = BufReader::new(upstream_reader);
-            let (head, informational_bytes) = read_final_response_head(
+            let head = read_final_response_head(
                 &mut upstream_reader,
                 &mut client_writer,
                 &test_timeouts(Duration::from_secs(1)),
@@ -815,7 +787,6 @@ mod tests {
             )
             .await?;
             assert_eq!(head.status, StatusCode::NO_CONTENT);
-            assert_eq!(informational_bytes, 0);
             assert_eq!(head.content_length, None);
             assert!(head.connection_close);
             assert!(!head.header_map().contains_key(http::header::CONTENT_LENGTH));
@@ -854,7 +825,7 @@ mod tests {
                 .write_all(format!("HTTP/1.1 {status} Test\r\n{field}\r\n").as_bytes())
                 .await?;
             let mut upstream_reader = BufReader::new(upstream_reader);
-            let (head, _) = read_final_response_head(
+            let head = read_final_response_head(
                 &mut upstream_reader,
                 &mut client_writer,
                 &test_timeouts(Duration::from_secs(1)),
@@ -887,7 +858,7 @@ mod tests {
 
             let mut upstream_reader = BufReader::new(upstream_reader);
             let peer: SocketAddr = "127.0.0.1:8080".parse()?;
-            let (head, _) = read_final_response_head(
+            let head = read_final_response_head(
                 &mut upstream_reader,
                 &mut client_writer,
                 &test_timeouts(Duration::from_secs(1)),

@@ -284,8 +284,8 @@ impl AccessLogBuilder {
         self
     }
 
-    pub fn bytes_out(mut self, bytes: u64) -> Self {
-        self.event.bytes_out = bytes;
+    pub(crate) fn add_bytes_out(mut self, bytes: u64) -> Self {
+        self.event.bytes_out = self.event.bytes_out.saturating_add(bytes);
         self
     }
 

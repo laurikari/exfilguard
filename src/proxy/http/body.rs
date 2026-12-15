@@ -69,7 +69,6 @@ impl BodyPlan {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ChunkedRelayStats {
     pub bytes_read: u64,
-    pub bytes_written: u64,
     pub had_trailers: bool,
 }
 
@@ -432,7 +431,6 @@ where
             ),
         )
         .await?;
-        stats.bytes_written = stats.bytes_written.saturating_add(line.len() as u64);
 
         if chunk_size == 0 {
             let mut trailer_lines = Vec::new();
@@ -489,9 +487,6 @@ where
                     ),
                 )
                 .await?;
-                stats.bytes_written = stats
-                    .bytes_written
-                    .saturating_add(trailer_line.len() as u64);
             }
             with_total_deadline(
                 total_deadline,
@@ -503,7 +498,6 @@ where
                 ),
             )
             .await?;
-            stats.bytes_written = stats.bytes_written.saturating_add(2);
             break;
         }
 
@@ -544,7 +538,6 @@ where
                 .await?;
             }
             stats.bytes_read = stats.bytes_read.saturating_add(read as u64);
-            stats.bytes_written = stats.bytes_written.saturating_add(read as u64);
         }
 
         let mut crlf = [0u8; 2];
@@ -586,7 +579,6 @@ where
         )
         .await?;
         stats.bytes_read = stats.bytes_read.saturating_add(2);
-        stats.bytes_written = stats.bytes_written.saturating_add(2);
     }
 
     Ok(stats)
@@ -698,12 +690,11 @@ pub async fn relay_unframed_body<S, C>(
     peer: SocketAddr,
     total_deadline: Option<Instant>,
     mut payload_copy: Option<&mut PayloadCopy<'_>>,
-) -> Result<u64>
+) -> Result<()>
 where
     S: AsyncRead + Unpin,
     C: AsyncWrite + Unpin,
 {
-    let mut transferred = 0u64;
     let mut buffer = [0u8; 8192];
     while remaining != Some(0) {
         let to_read = remaining
@@ -740,9 +731,8 @@ where
         if let Some(copy) = payload_copy.as_deref_mut() {
             with_total_deadline(total_deadline, copy.write(&buffer[..read], write_timeout)).await?;
         }
-        transferred = transferred.saturating_add(read as u64);
     }
-    Ok(transferred)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -959,7 +949,6 @@ mod tests {
         payload_source.read_to_end(&mut payload).await.unwrap();
         assert_eq!(forwarded, body);
         assert_eq!(payload, b"hello world");
-        assert_eq!(stats.bytes_written, body.len() as u64);
         assert!(!stats.had_trailers);
     }
 
@@ -991,7 +980,6 @@ mod tests {
         .expect("chunked response should relay successfully");
 
         assert_eq!(stats.bytes_read, body.len() as u64);
-        assert_eq!(stats.bytes_written, expected.len() as u64);
         assert!(stats.had_trailers);
 
         drop(client_stream);

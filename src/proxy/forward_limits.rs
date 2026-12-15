@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use http::StatusCode;
+use tokio::io::AsyncWrite;
 
+use crate::io_util::CountingWriter;
 use crate::proxy::{
     allow_log::AllowLogStats,
     forward_error::{RequestTimeout, ResponseAlreadyStarted},
@@ -70,12 +72,19 @@ struct ResponseProgressInner {
 impl ResponseProgress {
     /// Mark commitment before attempting the head write: a failed write can
     /// still have delivered a prefix to the client.
-    pub fn mark_started(&self, status: StatusCode, bytes_to_client: u64) {
+    pub fn mark_started(&self, status: StatusCode) {
         self.inner.status.store(status.as_u16(), Ordering::Relaxed);
-        self.inner
-            .bytes_to_client
-            .store(bytes_to_client, Ordering::Relaxed);
         self.inner.state.store(RESPONSE_STARTED, Ordering::Release);
+    }
+
+    /// Count HTTP/1 writes as they succeed, including informational responses
+    /// that precede commitment to a final status.
+    pub fn writer<W: AsyncWrite + Unpin>(&self, stream: W) -> impl AsyncWrite + Unpin {
+        CountingWriter::new(stream, |n| self.add_bytes(n))
+    }
+
+    pub fn bytes_to_client(&self) -> u64 {
+        self.inner.bytes_to_client.load(Ordering::Relaxed)
     }
 
     pub fn add_bytes(&self, bytes: u64) {
@@ -98,12 +107,7 @@ impl ResponseProgress {
 
     fn guard_result<T>(&self, result: Result<T>) -> Result<T> {
         match result {
-            Err(source)
-                if self.has_started()
-                    && source.downcast_ref::<ResponseAlreadyStarted>().is_none() =>
-            {
-                Err(self.started_error(source))
-            }
+            Err(source) if self.has_started() => Err(self.started_error(source)),
             result => result,
         }
     }
@@ -119,8 +123,7 @@ impl ResponseProgress {
     fn started_error(&self, source: anyhow::Error) -> anyhow::Error {
         let status = StatusCode::from_u16(self.inner.status.load(Ordering::Relaxed))
             .unwrap_or(StatusCode::BAD_GATEWAY);
-        let bytes_to_client = self.inner.bytes_to_client.load(Ordering::Relaxed);
-        ResponseAlreadyStarted::new(status, bytes_to_client, source).into()
+        ResponseAlreadyStarted::new(status, self.bytes_to_client(), source).into()
     }
 }
 
@@ -301,19 +304,21 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn deadline_reports_a_started_response() {
+    async fn deadline_counts_only_accepted_writes_of_a_started_response() {
+        use tokio::io::AsyncWriteExt;
+
         let deadline = RequestDeadline::new(Instant::now(), Some(Duration::from_secs(1)));
         let progress = ResponseProgress::default();
-        progress.mark_started(StatusCode::OK, 42);
-        let task_progress = progress.clone();
-        let task =
-            tokio::spawn(
-                async move { deadline.run(&task_progress, pending::<Result<()>>()).await },
-            );
-
-        tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let err = task.await.unwrap().unwrap_err();
+        let (stream, _peer) = tokio::io::duplex(42);
+        let mut writer = progress.writer(stream);
+        progress.mark_started(StatusCode::OK);
+        let err = deadline
+            .run(&progress, async {
+                writer.write_all(&[0; 100]).await?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
         let started = err.downcast_ref::<ResponseAlreadyStarted>().unwrap();
         assert_eq!(started.status, StatusCode::OK);
         assert_eq!(started.bytes_to_client, 42);
@@ -328,7 +333,7 @@ mod tests {
         let task = tokio::spawn(async move {
             deadline
                 .run(&task_progress, async {
-                    task_progress.mark_started(StatusCode::OK, 42);
+                    task_progress.mark_started(StatusCode::OK);
                     task_progress.mark_complete();
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     Ok(())

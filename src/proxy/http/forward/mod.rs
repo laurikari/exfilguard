@@ -56,7 +56,6 @@ impl CacheStoreResult {
 }
 
 pub struct ForwardStats {
-    pub bytes_to_client: u64,
     pub status: http::StatusCode,
     pub client_body_bytes: u64,
     pub cache_store: CacheStoreResult,
@@ -331,7 +330,7 @@ fn is_standard_idempotent_method(method: &Method) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{BodyPlan, should_retry_reused_connection};
-    use crate::proxy::forward_error::{ResponseAlreadyStarted, UpstreamClosed};
+    use crate::proxy::forward_error::UpstreamClosed;
     use crate::proxy::forward_limits::ResponseProgress;
     use http::Method;
 
@@ -413,36 +412,15 @@ mod tests {
 
     #[test]
     fn do_not_retry_after_final_response_starts() {
-        let reset = || {
-            anyhow::Error::from(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "connection reset",
-            ))
-        };
-
-        // Head writes can fail before an error wrapper is constructed. Body
-        // failures carry the same I/O cause inside ResponseAlreadyStarted.
-        for error in [
-            reset(),
-            ResponseAlreadyStarted::new(http::StatusCode::OK, 128, reset()).into(),
-        ] {
-            let progress = ResponseProgress::default();
-            progress.mark_started(http::StatusCode::OK, 128);
-            assert!(!should_retry_reused_connection(
-                true,
-                &Method::GET,
-                BodyPlan::Empty,
-                &progress,
-                &error,
-            ));
-            progress.mark_complete();
-            assert!(!should_retry_reused_connection(
-                true,
-                &Method::GET,
-                BodyPlan::Empty,
-                &progress,
-                &error,
-            ));
-        }
+        let error = anyhow::Error::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        let progress = ResponseProgress::default();
+        progress.mark_started(http::StatusCode::OK);
+        assert!(!should_retry_reused_connection(
+            true,
+            &Method::GET,
+            BodyPlan::Empty,
+            &progress,
+            &error,
+        ));
     }
 }

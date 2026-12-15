@@ -60,7 +60,7 @@ where
         .record_client_body_bytes(success.stats.client_body_bytes);
     handler.log_tracker.build_allow_log_stats(
         success.stats.status,
-        success.stats.bytes_to_client,
+        handler.response_progress.bytes_to_client(),
         success.upstream_addr,
         success.reused_existing,
     )
@@ -91,7 +91,8 @@ where
         handler.log_tracker.current_bytes(),
         handler.log_tracker.elapsed(),
         policy_response::forward_error_log_builder(
-            log.access_log_builder(),
+            log.access_log_builder()
+                .add_bytes_out(handler.response_progress.bytes_to_client()),
             &decision,
             &spec,
             error_detail,

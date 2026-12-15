@@ -67,24 +67,18 @@ where
 }
 
 /// Keep the count of accepted bytes visible to the caller even when a write is cancelled.
-pub struct CountingWriter<'a, W> {
+pub struct CountingWriter<W, F> {
     inner: W,
-    bytes_written: &'a mut u64,
+    count: F,
 }
 
-impl<'a, W> CountingWriter<'a, W> {
-    pub fn new(inner: W, bytes_written: &'a mut u64) -> Self {
-        Self {
-            inner,
-            bytes_written,
-        }
+impl<W, F: FnMut(u64)> CountingWriter<W, F> {
+    pub fn new(inner: W, count: F) -> Self {
+        Self { inner, count }
     }
 }
 
-impl<W> AsyncWrite for CountingWriter<'_, W>
-where
-    W: AsyncWrite + Unpin,
-{
+impl<W: AsyncWrite + Unpin, F: FnMut(u64) + Unpin> AsyncWrite for CountingWriter<W, F> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -92,7 +86,7 @@ where
     ) -> Poll<std::io::Result<usize>> {
         match Pin::new(&mut self.inner).poll_write(cx, buf) {
             Poll::Ready(Ok(written)) => {
-                *self.bytes_written = self.bytes_written.saturating_add(written as u64);
+                (self.count)(written as u64);
                 Poll::Ready(Ok(written))
             }
             other => other,
@@ -209,8 +203,7 @@ pub async fn copy_n_with_write_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unp
     mut remaining: u64,
     timeout: Duration,
     context: &str,
-) -> Result<u64> {
-    let mut total = 0u64;
+) -> Result<()> {
     let mut buffer = [0u8; 8192];
     while remaining > 0 {
         let to_read = remaining.min(buffer.len() as u64) as usize;
@@ -219,10 +212,9 @@ pub async fn copy_n_with_write_timeout<R: AsyncRead + Unpin, W: AsyncWrite + Unp
             anyhow::bail!("unexpected EOF while {context}");
         }
         write_all_with_timeout(writer, &buffer[..read], timeout, context).await?;
-        total = total.saturating_add(read as u64);
         remaining -= read as u64;
     }
-    Ok(total)
+    Ok(())
 }
 
 #[cfg(test)]
