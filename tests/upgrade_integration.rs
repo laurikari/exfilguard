@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use http::{HeaderMap, Method, StatusCode, Uri};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 use support::*;
@@ -41,18 +41,8 @@ fn assert_upgrade_response(response: &str) {
 }
 
 async fn upgrade_log(logs: &LogCapture, path: &str) -> Result<String> {
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if let Some(line) = logs.text().lines().find(|line| {
-                line.contains("error_reason=\"upgrade_unsupported\"") && line.contains(path)
-            }) {
-                return line.to_string();
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .context("missing upgrade rejection access log")
+    logs.wait_for_line(&["error_reason=\"upgrade_unsupported\"", path])
+        .await
 }
 
 #[tokio::test]

@@ -15,7 +15,7 @@ use http::{HeaderValue, StatusCode};
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{sleep, timeout};
@@ -268,7 +268,6 @@ impl Drop for BumpedH2Client {
 pub struct BumpedTlsFixture {
     upstream_addr: SocketAddr,
     upstream_host: String,
-    client_root_store: RootCertStore,
     tls_stream: Option<tokio_rustls::client::TlsStream<TcpStream>>,
     shutdown_tx: oneshot::Sender<()>,
     upstream_task: tokio::task::JoinHandle<Result<()>>,
@@ -453,23 +452,19 @@ impl BumpedTlsFixture {
             })
         };
 
-        let mut client_root_store = RootCertStore::empty();
-        let (added_client, _) =
-            client_root_store.add_parsable_certificates([ca.root_certificate_der()]);
-        assert!(added_client > 0, "expected CA root to be trusted by client");
-        let tls_stream = connect_bumped_tls(
-            harness.addr,
-            upstream_host,
-            upstream_addr.port(),
-            &client_root_store,
-            client_protocols,
-        )
-        .await?;
+        let tls_stream = harness
+            .connect_bumped_tls(
+                harness.connect().await?,
+                upstream_host,
+                upstream_addr.port(),
+                client_protocols,
+                "Proxy-Connection: keep-alive\r\n",
+            )
+            .await?;
 
         Ok(Self {
             upstream_addr,
             upstream_host: upstream_host.to_string(),
-            client_root_store,
             tls_stream: Some(tls_stream),
             shutdown_tx,
             upstream_task,
@@ -519,14 +514,15 @@ impl BumpedTlsFixture {
     pub async fn reconnect(&mut self, protocols: ClientProtocols) -> Result<()> {
         self.tls_stream.take();
         self.tls_stream = Some(
-            connect_bumped_tls(
-                self.harness.addr,
-                &self.upstream_host,
-                self.upstream_addr.port(),
-                &self.client_root_store,
-                protocols,
-            )
-            .await?,
+            self.harness
+                .connect_bumped_tls(
+                    self.harness.connect().await?,
+                    &self.upstream_host,
+                    self.upstream_addr.port(),
+                    protocols,
+                    "Proxy-Connection: keep-alive\r\n",
+                )
+                .await?,
         );
         Ok(())
     }
@@ -581,30 +577,30 @@ impl BumpedTlsFixture {
     }
 }
 
-async fn connect_bumped_tls(
-    proxy_addr: SocketAddr,
-    upstream_host: &str,
-    upstream_port: u16,
-    client_root_store: &RootCertStore,
-    protocols: ClientProtocols,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let client_tls_config = protocols.build(client_root_store.clone())?;
-    let mut stream = TcpStream::connect(proxy_addr).await?;
-    let connect_request = format!(
-        "CONNECT {upstream_host}:{upstream_port} HTTP/1.1\r\nHost: {upstream_host}:{upstream_port}\r\nProxy-Connection: keep-alive\r\n\r\n"
-    );
-    stream.write_all(connect_request.as_bytes()).await?;
-    stream.flush().await?;
+impl ProxyHarness {
+    /// Perform CONNECT and the inner TLS handshake over either a plain or TLS proxy connection.
+    pub async fn connect_bumped_tls<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        mut stream: S,
+        host: &str,
+        port: u16,
+        protocols: ClientProtocols,
+        extra_headers: &str,
+    ) -> Result<tokio_rustls::client::TlsStream<S>> {
+        let request =
+            format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{extra_headers}\r\n");
+        stream.write_all(request.as_bytes()).await?;
+        stream.flush().await?;
+        let response = read_until_double_crlf(&mut stream).await?;
+        anyhow::ensure!(response.starts_with("HTTP/1.1 200"), "{response}");
 
-    let connect_response = read_until_double_crlf(&mut stream).await?;
-    assert!(
-        connect_response.starts_with("HTTP/1.1 200"),
-        "unexpected CONNECT response: {connect_response}"
-    );
-
-    let connector = tokio_rustls::TlsConnector::from(client_tls_config);
-    let server_name = ServerName::try_from(upstream_host.to_string()).unwrap();
-    Ok(connector.connect(server_name, stream).await?)
+        let mut roots = RootCertStore::empty();
+        roots.add(self.ca.root_certificate_der())?;
+        let connector = tokio_rustls::TlsConnector::from(protocols.build(roots)?);
+        Ok(connector
+            .connect(ServerName::try_from(host.to_owned())?, stream)
+            .await?)
+    }
 }
 
 async fn serve_tls_keepalive(

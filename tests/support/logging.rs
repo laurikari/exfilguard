@@ -85,16 +85,37 @@ impl LogCapture {
     }
 
     pub async fn wait_for(&self, fragment: &str) -> anyhow::Result<String> {
+        self.wait_for_line(&[fragment]).await?;
+        Ok(self.text())
+    }
+
+    pub async fn wait_for_line(&self, fragments: &[&str]) -> anyhow::Result<String> {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
             loop {
-                let text = self.text();
-                if text.contains(fragment) {
-                    return text;
+                if let Some(line) = self
+                    .text()
+                    .lines()
+                    .find(|line| fragments.iter().all(|fragment| line.contains(fragment)))
+                {
+                    return line.to_owned();
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
         })
         .await
-        .map_err(|_| anyhow::anyhow!("missing log fragment {fragment:?}: {}", self.text()))
+        .map_err(|_| anyhow::anyhow!("missing log line matching {fragments:?}: {}", self.text()))
+    }
+}
+
+pub fn log_field_value(line: &str, field: &str) -> Option<String> {
+    let needle = format!("{field}=");
+    let start = line.find(&needle)? + needle.len();
+    let rest = &line[start..];
+    if let Some(rest) = rest.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(rest[..end].to_string())
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        Some(rest[..end].to_string())
     }
 }

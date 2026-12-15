@@ -53,45 +53,6 @@ async fn capture_tls_client_hello(host: &str) -> Result<Vec<u8>> {
     Ok(record)
 }
 
-async fn read_tunnel_tail(stream: &mut TcpStream) -> Result<Vec<u8>> {
-    timeout(StdDuration::from_secs(3), async {
-        let mut tail = Vec::new();
-        let mut buffer = [0u8; 1024];
-        loop {
-            match stream.read(&mut buffer).await {
-                Ok(0) => return Ok(tail),
-                Ok(read) => tail.extend_from_slice(&buffer[..read]),
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        ErrorKind::ConnectionReset
-                            | ErrorKind::BrokenPipe
-                            | ErrorKind::UnexpectedEof
-                    ) =>
-                {
-                    return Ok(tail);
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    })
-    .await
-    .context("tunnel did not close after terminal relay condition")?
-}
-
-fn log_field_value(line: &str, field: &str) -> Option<String> {
-    let needle = format!("{field}=");
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    if let Some(rest) = rest.strip_prefix('"') {
-        let end = rest.find('"')?;
-        Some(rest[..end].to_string())
-    } else {
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        Some(rest[..end].to_string())
-    }
-}
-
 async fn wait_for_bumped_upstream_requests(
     fixture: &BumpedTlsFixture,
     expected: usize,
@@ -982,6 +943,7 @@ async fn http_invalid_upstream_chunk_closes_started_response_without_502() -> Re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_truncated_fixed_body_closes_started_response_without_502() -> Result<()> {
+    let logs = LogCapture::new("info").await;
     let upstream = TestUpstream::http_response(
         b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort".to_vec(),
     )
@@ -1019,6 +981,14 @@ async fn http_truncated_fixed_body_closes_started_response_without_502() -> Resu
     assert!(
         !response.contains("502 Bad Gateway"),
         "proxy appended a 502 to the truncated response: {response}"
+    );
+
+    let record = logs
+        .wait_for_line(&["path=\"/truncated\"", "response_body_failed"])
+        .await?;
+    assert_eq!(
+        log_field_value(&record, "bytes_out"),
+        Some(response.len().to_string())
     );
 
     client.shutdown().await;

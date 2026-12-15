@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::time::Duration as StdDuration;
 
 use anyhow::{Context, Result, anyhow};
@@ -98,4 +99,30 @@ fn extract_content_length(head: &str) -> Result<usize> {
         }
     }
     Err(anyhow!("missing Content-Length header"))
+}
+
+pub async fn read_tunnel_tail(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
+    timeout(StdDuration::from_secs(3), async {
+        let mut tail = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stream.read(&mut buffer).await {
+                Ok(0) => return Ok(tail),
+                Ok(read) => tail.extend_from_slice(&buffer[..read]),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return Ok(tail);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    })
+    .await
+    .context("tunnel did not close after terminal relay condition")?
 }
