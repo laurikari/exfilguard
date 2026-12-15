@@ -6,11 +6,52 @@ mod pipeline;
 mod server;
 pub mod upstream;
 
+use crate::proxy::connect::ResolvedTarget;
+
 pub use body::{BodyTooLarge, InvalidRequestBody};
 pub(crate) use codec::{Http1HeaderAccumulator, Http1ResponseHead};
 pub use pipeline::{respond_with_access_log, shutdown_stream};
 pub use server::handle_decrypted_https;
 pub(crate) use server::handle_http;
+
+enum Disposition<T> {
+    Continue,
+    Close,
+    Upgrade(T),
+}
+
+type ClientDisposition = Disposition<Box<WebSocketSession>>;
+
+struct WebSocketSession {
+    connection: upstream::UpstreamConnection,
+    prefetched: Vec<u8>,
+    request_id: String,
+    expires_at: Option<tokio::time::Instant>,
+}
+
+enum RequestTransport<'a> {
+    Http(Option<&'a ResolvedTarget>),
+    WebSocket {
+        binding: &'a ResolvedTarget,
+        offer: codec::WebSocketOffer,
+    },
+}
+
+impl RequestTransport<'_> {
+    fn offer(&self) -> Option<&codec::WebSocketOffer> {
+        match self {
+            Self::Http(_) => None,
+            Self::WebSocket { offer, .. } => Some(offer),
+        }
+    }
+
+    fn binding(&self) -> Option<&ResolvedTarget> {
+        match self {
+            Self::Http(binding) => *binding,
+            Self::WebSocket { binding, .. } => Some(binding),
+        }
+    }
+}
 
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing {

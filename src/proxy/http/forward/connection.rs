@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 
 use crate::authorization::FinalizedRequestV1;
 use crate::io_util::{CountingWriter, write_all_with_timeout};
-use crate::proxy::forward_error::ResponseAlreadyStarted;
+use crate::proxy::forward_error::{AuthorizationExpired, ResponseAlreadyStarted};
 use crate::util::timeout_with_context;
 
 use super::cache::{CacheResponse, prepare_cache_write};
@@ -82,7 +82,7 @@ where
         request,
         headers,
         body_plan,
-        offer,
+        transport,
         timeouts,
         request_deadline,
         response_progress,
@@ -92,6 +92,7 @@ where
         app,
         ..
     } = req;
+    let offer = transport.offer();
     let max_response_header_bytes = app.settings.max_response_header_size;
     let request_deadline = request_deadline.instant();
     let request_bytes = Zeroizing::new(match finalized.as_ref() {
@@ -213,7 +214,16 @@ where
     .await;
 
     let override_connection = match disposition {
-        Disposition::Upgrade(_) => Some(ConnectionOverride::WebSocket),
+        Disposition::Upgrade(_) => {
+            if decision
+                .authorization
+                .as_ref()
+                .is_some_and(|auth| tokio::time::Instant::now() >= auth.policy.expires_at)
+            {
+                return Err(AuthorizationExpired.into());
+            }
+            Some(ConnectionOverride::WebSocket)
+        }
         Disposition::Close => Some(ConnectionOverride::Close),
         Disposition::Continue => None,
     };

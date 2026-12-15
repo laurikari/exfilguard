@@ -149,7 +149,7 @@ impl<'a> RequestLogContext<'a> {
 pub fn evaluate_request<'a>(
     peer: SocketAddr,
     parsed: &'a ParsedRequest,
-    snapshot: &'a PolicySnapshot,
+    snapshot: &PolicySnapshot,
     log_queries: bool,
     log_config: PolicyLogConfig,
 ) -> PolicyOutcome<'a> {
@@ -208,7 +208,7 @@ pub fn evaluate_request<'a>(
 pub(crate) fn evaluate_delegated_request<'a>(
     peer: SocketAddr,
     parsed: &'a ParsedRequest,
-    snapshot: &'a PolicySnapshot,
+    snapshot: &PolicySnapshot,
     authorization: (Arc<AuthorizationToken>, Arc<ResolvedAuthorizationPolicy>),
     authorization_service: Arc<str>,
     log_queries: bool,
@@ -348,7 +348,7 @@ pub(crate) fn evaluate_delegated_request<'a>(
 fn evaluate_delegated_connect<'a>(
     peer: SocketAddr,
     parsed: &'a ParsedRequest,
-    snapshot: &'a PolicySnapshot,
+    snapshot: &PolicySnapshot,
     token: Arc<AuthorizationToken>,
     authorization_policy: Arc<ResolvedAuthorizationPolicy>,
     log_ctx: RequestLogContext<'a>,
@@ -501,6 +501,7 @@ fn log_policy_allow(
         method = %parsed.method,
         scheme = scheme_name(parsed.scheme),
         host = %parsed.host,
+        authority = parsed.authority_host(),
         path = %logged_path,
         request_id = request_id,
         session_id = session_id,
@@ -532,6 +533,7 @@ fn log_authorization_deny(
         method = %parsed.method,
         scheme = scheme_name(parsed.scheme),
         host = %parsed.host,
+        authority = parsed.authority_host(),
         path = log.logged_path(),
         request_id = log.request_id(),
         "authorization service deny decision"
@@ -565,6 +567,7 @@ fn log_policy_deny(
         method = %parsed.method,
         scheme = scheme_name(parsed.scheme),
         host = %parsed.host,
+        authority = parsed.authority_host(),
         path = %logged_path,
         request_id = request_id,
         session_id = session_id,
@@ -594,6 +597,7 @@ fn log_policy_default(
         method = %parsed.method,
         scheme = scheme_name(parsed.scheme),
         host = %parsed.host,
+        authority = parsed.authority_host(),
         path = %logged_path,
         request_id = request_id,
         session_id = session_id,

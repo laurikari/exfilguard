@@ -139,12 +139,17 @@ impl MisdirectedRequest {
     }
 }
 
+#[derive(Debug, Error)]
+#[error("delegated authorization expired before the protocol switch")]
+pub(crate) struct AuthorizationExpired;
+
 /// Normalized classification of forwarding failures so HTTP/1.1 and HTTP/2 can react consistently.
 pub enum ForwardErrorKind<'a> {
     ResponseAlreadyStarted(&'a ResponseAlreadyStarted),
     Http2StreamReset,
     RequestTimeout,
     ClientBodyIdleTimeout,
+    AuthorizationExpired,
     CredentialPreparationFailed,
     CredentialRequestRejected(&'a CredentialRequestRejected),
     InvalidRequestBody(&'a InvalidRequestBody),
@@ -162,6 +167,7 @@ impl ForwardErrorKind<'_> {
             Self::Http2StreamReset => "http2_stream_reset",
             Self::RequestTimeout => "request_timeout",
             Self::ClientBodyIdleTimeout => "request_body_timeout",
+            Self::AuthorizationExpired => "authorization_expired",
             Self::CredentialPreparationFailed => "credential_preparation_failed",
             Self::CredentialRequestRejected(_) => "credential_request_rejected",
             Self::InvalidRequestBody(_) => "invalid_request_body",
@@ -183,6 +189,8 @@ pub fn classify_forward_error(err: &Error) -> ForwardErrorKind<'_> {
         ForwardErrorKind::RequestTimeout
     } else if err.downcast_ref::<ClientBodyIdleTimeout>().is_some() {
         ForwardErrorKind::ClientBodyIdleTimeout
+    } else if err.is::<AuthorizationExpired>() {
+        ForwardErrorKind::AuthorizationExpired
     } else if err.downcast_ref::<CredentialPreparationFailed>().is_some() {
         ForwardErrorKind::CredentialPreparationFailed
     } else if let Some(rejected) = err.downcast_ref::<CredentialRequestRejected>() {
@@ -208,7 +216,19 @@ pub fn classify_forward_error(err: &Error) -> ForwardErrorKind<'_> {
     }
 }
 
-pub fn log_forward_error(kind: &ForwardErrorKind<'_>, log: &RequestLogContext<'_>, err: &Error) {
+pub(crate) fn report_forward_error<'e>(
+    log: &RequestLogContext<'_>,
+    err: &'e Error,
+) -> ForwardErrorKind<'e> {
+    let kind = classify_forward_error(err);
+    if !matches!(kind, ForwardErrorKind::AuthorizationExpired) {
+        crate::metrics::record_upstream_error(kind.as_metric_label());
+        log_forward_error(&kind, log, err);
+    }
+    kind
+}
+
+fn log_forward_error(kind: &ForwardErrorKind<'_>, log: &RequestLogContext<'_>, err: &Error) {
     let peer = log.peer();
     let request_id = log.request_id();
     let method = log.method();
@@ -364,7 +384,7 @@ pub fn log_forward_error(kind: &ForwardErrorKind<'_>, log: &RequestLogContext<'_
             error = %err,
             "upstream request failed"
         ),
-        ForwardErrorKind::BodyTooLarge(_) => {}
+        ForwardErrorKind::BodyTooLarge(_) | ForwardErrorKind::AuthorizationExpired => {}
     }
 }
 

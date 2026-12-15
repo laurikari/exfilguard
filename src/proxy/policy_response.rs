@@ -1,9 +1,8 @@
-use anyhow::Result;
 use http::StatusCode;
 
 use crate::logging::AccessLogBuilder;
 use crate::proxy::{
-    forward_error::{ForwardErrorKind, classify_forward_error, log_forward_error},
+    forward_error::ForwardErrorKind,
     forward_limits::AllowLogTracker,
     policy_eval::{AllowDecision, DenyDecision, RequestLogContext},
 };
@@ -92,6 +91,14 @@ pub fn forward_error_spec(kind: &ForwardErrorKind<'_>) -> ForwardErrorSpec {
             extra_client_bytes: body.bytes_read,
             log_reason: "body_too_large",
         },
+        ForwardErrorKind::AuthorizationExpired => ForwardErrorSpec {
+            status: StatusCode::FORBIDDEN,
+            body_http1: b"authorization expired\r\n",
+            body_http2: "authorization expired",
+            decision: "DENY",
+            extra_client_bytes: 0,
+            log_reason: "authorization_expired",
+        },
         ForwardErrorKind::PrivateAddress(_) => ForwardErrorSpec {
             status: StatusCode::FORBIDDEN,
             body_http1: b"upstream address blocked (private_address)\r\n",
@@ -159,43 +166,6 @@ pub fn forward_disconnect_log_builder(
             .status(started.status)
             .bytes(tracker.current_bytes(), started.bytes_to_client),
         _ => builder,
-    }
-}
-
-/// Indicates whether forwarding completed successfully or the protocol already
-/// responded to the client following an upstream failure.
-pub enum ForwardOutcome<T, E> {
-    Completed(T),
-    Responded(E),
-}
-
-pub struct ForwardErrorContext<'a> {
-    pub spec: ForwardErrorSpec,
-    pub log: RequestLogContext<'a>,
-    pub decision: AllowDecision,
-    pub error_detail: String,
-}
-
-/// Shared helper for responding to forwarding failures after a policy ALLOW decision.
-pub async fn handle_forward_result<'a, T>(
-    decision: &AllowDecision,
-    log: RequestLogContext<'a>,
-    result: anyhow::Result<T>,
-) -> Result<ForwardOutcome<T, ForwardErrorContext<'a>>> {
-    match result {
-        Ok(value) => Ok(ForwardOutcome::Completed(value)),
-        Err(err) => {
-            let kind = classify_forward_error(&err);
-            crate::metrics::record_upstream_error(kind.as_metric_label());
-            log_forward_error(&kind, &log, &err);
-            let spec = forward_error_spec(&kind);
-            Ok(ForwardOutcome::Responded(ForwardErrorContext {
-                spec,
-                log,
-                decision: decision.clone(),
-                error_detail: err.to_string(),
-            }))
-        }
     }
 }
 
@@ -268,6 +238,7 @@ pub fn decorate_default_deny_log(builder: AccessLogBuilder) -> AccessLogBuilder 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::forward_error::{AuthorizationExpired, classify_forward_error};
     use crate::{
         config::Scheme,
         proxy::{
@@ -276,7 +247,7 @@ mod tests {
             request::ParsedRequest,
         },
     };
-    use anyhow::{Result, anyhow};
+    use anyhow::anyhow;
     use http::Method;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -376,33 +347,13 @@ mod tests {
         assert_eq!(event.error_reason.as_deref(), Some("http2_stream_reset"));
     }
 
-    #[tokio::test]
-    async fn forward_result_passes_success_through() -> Result<()> {
-        let decision = sample_decision();
-        let parsed = sample_request();
-        let log = sample_log(&parsed);
-        let outcome = handle_forward_result(&decision, log, Ok::<_, anyhow::Error>(())).await?;
-
-        assert!(matches!(outcome, ForwardOutcome::Completed(())));
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn forward_result_invokes_responder_on_error() -> Result<()> {
-        let decision = sample_decision();
-        let parsed = sample_request();
-        let log = sample_log(&parsed);
-
-        let outcome = handle_forward_result(&decision, log, Err::<(), _>(anyhow!("boom"))).await?;
-
-        if let ForwardOutcome::Responded(ctx) = outcome {
-            assert_eq!(ctx.spec.status, StatusCode::BAD_GATEWAY);
-            assert_eq!(ctx.log.logged_path(), "/resource");
-            assert_eq!(ctx.decision.rule.as_ref(), "rule");
-        } else {
-            panic!("expected responded outcome");
-        }
-        Ok(())
+    #[test]
+    fn expired_authorization_denies_the_switch() {
+        let err = anyhow::Error::new(AuthorizationExpired);
+        let spec = forward_error_spec(&classify_forward_error(&err));
+        assert_eq!(spec.status, StatusCode::FORBIDDEN);
+        assert_eq!(spec.decision, "DENY");
+        assert_eq!(spec.log_reason, "authorization_expired");
     }
 
     #[test]

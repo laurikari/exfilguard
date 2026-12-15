@@ -15,21 +15,21 @@ use crate::proxy::request::ParsedRequest;
 /// happens after a policy decision is made—e.g., establishing a TCP splice
 /// for CONNECT or forwarding an HTTP request to an upstream pool.
 #[async_trait]
-pub(crate) trait RequestHandler {
+pub(crate) trait RequestHandler<'req> {
     type Output;
 
-    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'_>) -> Result<Self::Output>;
+    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output>;
 
-    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'_>) -> Result<Self::Output>;
+    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'req>) -> Result<Self::Output>;
 
     async fn on_default_deny(
         &mut self,
-        outcome: policy_eval::DefaultDenyOutcome<'_>,
+        outcome: policy_eval::DefaultDenyOutcome<'req>,
     ) -> Result<Self::Output>;
 
     async fn on_tls_bump_preflight(
         &mut self,
-        outcome: policy_eval::TlsBumpPreflightOutcome<'_>,
+        outcome: policy_eval::TlsBumpPreflightOutcome<'req>,
     ) -> Result<Self::Output>
     where
         Self: Send,
@@ -40,17 +40,17 @@ pub(crate) trait RequestHandler {
 
     async fn on_auth_deny(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
+        log: policy_eval::RequestLogContext<'req>,
     ) -> Result<Self::Output>;
 
     async fn on_authorization_service_error(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
+        log: policy_eval::RequestLogContext<'req>,
     ) -> Result<Self::Output>;
 
     async fn on_request_timeout(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
+        log: policy_eval::RequestLogContext<'req>,
     ) -> Result<Self::Output>
     where
         Self: Send,
@@ -61,9 +61,9 @@ pub(crate) trait RequestHandler {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn process_request<H: RequestHandler + Send>(
+pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
     peer: SocketAddr,
-    parsed: &ParsedRequest,
+    parsed: &'req ParsedRequest,
     snapshot: &PolicySnapshot,
     authorization: Option<(
         &AuthorizationServices,
@@ -169,8 +169,8 @@ pub(crate) async fn process_request<H: RequestHandler + Send>(
     dispatch_policy_outcome(policy_outcome, handler).await
 }
 
-async fn dispatch_policy_outcome<H: RequestHandler + Send>(
-    policy_outcome: PolicyOutcome<'_>,
+async fn dispatch_policy_outcome<'req, H: RequestHandler<'req> + Send>(
+    policy_outcome: PolicyOutcome<'req>,
     handler: &mut H,
 ) -> Result<H::Output> {
     let inflight_client = match &policy_outcome {

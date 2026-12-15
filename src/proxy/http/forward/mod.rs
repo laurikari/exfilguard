@@ -14,15 +14,15 @@ use tracing::debug;
 
 use crate::authorization::{BodyAccess, BufferedBody, FinalizedProtocol, FinalizedRequestV1};
 use crate::proxy::AppContext;
-use crate::proxy::connect::ResolvedTarget;
 use crate::proxy::forward_error::{InformationalResponseStarted, UpstreamClosed};
 use crate::proxy::forward_limits::{AllowLogTracker, RequestDeadline, ResponseProgress};
 use crate::proxy::policy_eval::AllowDecision;
 use crate::proxy::request::ParsedRequest;
 
 use super::body::{BodyPlan, BodyTooLarge, buffer_chunked_body, buffer_fixed_body};
-use super::codec::{Http1HeaderAccumulator, WebSocketOffer};
+use super::codec::Http1HeaderAccumulator;
 use super::upstream::{UpstreamConnection, UpstreamKey, UpstreamPool};
+use super::{ClientDisposition, Disposition, RequestTransport, WebSocketSession};
 
 pub(crate) use connection::UpstreamIo;
 #[cfg(test)]
@@ -62,20 +62,9 @@ pub struct ForwardStats {
     pub cache_store: CacheStoreResult,
 }
 
-pub(super) enum Disposition<T> {
-    Continue,
-    Close,
-    Upgrade(T),
-}
-
-pub(super) struct UpgradedConnection {
-    pub connection: UpstreamConnection,
-    pub prefetched: Vec<u8>,
-}
-
 pub(super) struct ForwardResult {
     pub stats: ForwardStats,
-    pub disposition: Disposition<Box<UpgradedConnection>>,
+    pub disposition: ClientDisposition,
     pub upstream_addr: SocketAddr,
     pub reused_existing: bool,
 }
@@ -83,10 +72,10 @@ pub(super) struct ForwardResult {
 #[derive(Clone, Copy)]
 pub(super) struct ForwardRequest<'a> {
     pub request: &'a ParsedRequest,
+    pub request_id: &'a str,
     pub headers: &'a Http1HeaderAccumulator,
     pub body_plan: BodyPlan,
-    pub binding: Option<&'a ResolvedTarget>,
-    pub offer: Option<&'a WebSocketOffer>,
+    pub transport: &'a RequestTransport<'a>,
     pub timeouts: &'a ForwardTimeouts,
     pub request_deadline: RequestDeadline,
     pub response_progress: &'a ResponseProgress,
@@ -128,9 +117,12 @@ where
     }
 
     // Credentials and protocol upgrades always get a dedicated connection.
-    let pool_key = (credential.is_none() && req.offer.is_none())
+    let pool_key = (credential.is_none() && req.transport.offer().is_none())
         .then(|| UpstreamKey::from_request(request, authorization.map(|auth| auth.token.hash())));
     let mut cached = pool_key.as_ref().and_then(|key| pool.take(key));
+    if pool_key.is_some() && cached.is_none() {
+        crate::metrics::record_pool_miss();
+    }
     loop {
         let reused_existing = cached.is_some();
         let (mut connection, finalized) = if let Some(conn) = cached.take() {
@@ -145,7 +137,7 @@ where
             let addresses = crate::proxy::upstream::resolve_or_use_binding(
                 &request.host,
                 port,
-                req.binding,
+                req.transport.binding(),
                 app.upstream_resolver(),
                 app.settings.dns_resolve_timeout(),
             )
@@ -156,7 +148,6 @@ where
                 }
                 None => None,
             };
-            crate::metrics::record_pool_miss();
             let conn =
                 UpstreamConnection::connect_resolved(request, app, timeouts.connect, &addresses)
                     .await?;
@@ -169,9 +160,7 @@ where
         let (stats, disposition) = match result {
             Ok(response) => response,
             Err(err) => {
-                if let Err(shutdown_err) = connection.shutdown(timeouts.response_io).await {
-                    debug!(%upstream_addr, error = %shutdown_err, "failed to shutdown upstream connection after error");
-                }
+                connection.shutdown(timeouts.response_io).await;
                 if should_retry_reused_connection(
                     reused_existing,
                     &request.method,
@@ -187,27 +176,25 @@ where
         };
         let disposition = match disposition {
             Disposition::Upgrade(prefetched) => {
-                Disposition::Upgrade(Box::new(UpgradedConnection {
+                ClientDisposition::Upgrade(Box::new(WebSocketSession {
                     connection,
                     prefetched,
+                    request_id: req.request_id.to_owned(),
+                    expires_at: authorization.map(|auth| auth.policy.expires_at),
                 }))
             }
-            Disposition::Continue | Disposition::Close => {
-                let keep_alive = matches!(disposition, Disposition::Continue);
+            Disposition::Continue => {
                 // Some origins send a body after HEAD, desynchronizing the next response.
-                if keep_alive
-                    && request.method != Method::HEAD
-                    && let Some(key) = pool_key
-                {
+                if let Some(key) = pool_key.filter(|_| request.method != Method::HEAD) {
                     pool.put(key, connection, timeouts.response_io);
-                } else if let Err(err) = connection.shutdown(timeouts.response_io).await {
-                    debug!(%upstream_addr, error = %err, "failed to shutdown upstream connection after response");
-                }
-                if keep_alive {
-                    Disposition::Continue
                 } else {
-                    Disposition::Close
+                    connection.shutdown(timeouts.response_io).await;
                 }
+                ClientDisposition::Continue
+            }
+            Disposition::Close => {
+                connection.shutdown(timeouts.response_io).await;
+                ClientDisposition::Close
             }
         };
         return Ok(ForwardResult {
@@ -277,7 +264,7 @@ where
     log_tracker.record_client_body_bytes(client_body_bytes);
     let mut finalized = FinalizedRequestV1::new(
         request,
-        request::upstream_headers(headers, req.offer)
+        request::upstream_headers(headers, req.transport.offer())
             .map(|header| (header.header_name().clone(), header.header_value().clone())),
         headers.content_length(),
         buffered_body,

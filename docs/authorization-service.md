@@ -82,9 +82,11 @@ local and service policies. For proxy-managed credentials, use the same scheme
 in the local credential limit. The finalized request uses `scheme = "wss"` and
 the handshake headers sent to the origin. Protected headers may carry API
 credentials. Both the local limit and the service rule reserve
-`Sec-WebSocket-*` headers for negotiation. The delegated policy's `expires_at`
-limits the handshake and the live session. A local policy reload or the end of
-the policy cache lifetime leaves an accepted session running.
+`Sec-WebSocket-*` headers for negotiation. ExfilGuard checks the delegated
+policy's `expires_at` before forwarding a valid 101 and returns 403 if the grant
+has expired. Other HTTP responses follow the ordinary HTTP timeouts. An open
+session closes at `expires_at`. A local policy reload or the end of the policy
+cache lifetime leaves an accepted session running.
 
 Only an allow rule may contain `credential`. ExfilGuard treats `credential_reference` only as a
 name. The reference, requested headers, body access, and request URL must fit a `credential_limit`

@@ -89,15 +89,21 @@ pub struct ProxyHarness {
 }
 
 impl ProxyHarness {
-    pub fn reload(&self, clients: &str, policies: &str) -> Result<()> {
+    pub fn reload(
+        &self,
+        clients: &str,
+        policies: &str,
+    ) -> Result<std::sync::Weak<policy::model::CompiledConfig>> {
         write_clients_and_policies(&self.dirs, clients, policies)?;
         let config = self.settings.load_runtime_config()?;
         let compiled = Arc::new(policy::compile::compile_config(&config)?);
+        let snapshot = Arc::downgrade(&compiled);
         self.policy_tx
             .send(PolicySnapshot::new(compiled))
             .map_err(|_| anyhow::anyhow!("proxy policy receiver closed"))?;
-        Ok(())
+        Ok(snapshot)
     }
+
     pub async fn connect(&self) -> Result<TcpStream> {
         Ok(TcpStream::connect(self.addr).await?)
     }

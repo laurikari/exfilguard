@@ -97,22 +97,13 @@ impl AuthorizationToken {
 pub(crate) struct ResolvedAuthorizationPolicy {
     pub(crate) dynamic: DynamicPolicy,
     pub(crate) policy_version: Arc<str>,
-    expires_at: u64,
+    /// Session grants can outlive the policy cache entry.
+    pub(crate) expires_at: Instant,
     wall_valid_until: u64,
     valid_until: Instant,
 }
 
 impl ResolvedAuthorizationPolicy {
-    /// The policy lifetime is independent of the shorter cache lifetime.
-    pub(crate) fn expiry_deadline(&self) -> Instant {
-        let now = Instant::now();
-        let remaining = UNIX_EPOCH
-            .checked_add(Duration::from_secs(self.expires_at))
-            .and_then(|expiry| expiry.duration_since(SystemTime::now()).ok())
-            .unwrap_or_default();
-        now.checked_add(remaining).unwrap_or(now)
-    }
-
     fn is_valid(&self) -> bool {
         Instant::now() < self.valid_until
             && unix_now().is_some_and(|now| now < self.wall_valid_until)
@@ -124,7 +115,7 @@ impl ResolvedAuthorizationPolicy {
         Arc::new(Self {
             dynamic: DynamicPolicy::compile_rules(rules).unwrap(),
             policy_version: Arc::from("test-policy"),
-            expires_at: now + 60,
+            expires_at: Instant::now() + Duration::from_secs(60),
             wall_valid_until: now + 60,
             valid_until: Instant::now() + Duration::from_secs(60),
         })
@@ -667,11 +658,12 @@ impl PolicyResolver {
                 && policy_version.bytes().all(|byte| byte.is_ascii_graphic()),
             "policy_version must contain 1 to {MAX_POLICY_VERSION_SIZE} visible ASCII bytes"
         );
+        let resolved_at = Instant::now();
         let now_system = SystemTime::now();
-        let now = now_system
+        let unix_time = now_system
             .duration_since(UNIX_EPOCH)
-            .context("system time is before the Unix epoch")?
-            .as_secs();
+            .context("system time is before the Unix epoch")?;
+        let now = unix_time.as_secs();
         ensure!(expires_at > now, "authorization policy is expired");
         ensure!(
             cache_until > now,
@@ -728,7 +720,10 @@ impl PolicyResolver {
         let dynamic = DynamicPolicy::compile(rules)?;
         let wall_valid_until = expires_at.min(cache_until);
         let ttl = bounded_cache_ttl(now_system, wall_valid_until, self.max_cache_duration)?;
-        let valid_until = Instant::now()
+        let expires_at = resolved_at
+            .checked_add(Duration::from_secs(expires_at) - unix_time)
+            .context("authorization policy lifetime exceeds the monotonic clock range")?;
+        let valid_until = resolved_at
             .checked_add(ttl)
             .context("authorization policy cache lifetime exceeds the monotonic clock range")?;
 
@@ -1219,7 +1214,7 @@ mod tests {
             )])
             .unwrap(),
             policy_version: Arc::from("expired-policy"),
-            expires_at: now + 60,
+            expires_at: Instant::now() + Duration::from_secs(60),
             wall_valid_until: now,
             valid_until: Instant::now(),
         });

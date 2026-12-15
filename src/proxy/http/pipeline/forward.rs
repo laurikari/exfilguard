@@ -16,6 +16,7 @@ use super::super::forward::{ForwardRequest, ForwardResult, ForwardTimeouts, forw
 pub(super) async fn forward_request<S>(
     handler: &mut Http1RequestHandler<'_, S>,
     decision: &AllowDecision,
+    request_id: &str,
 ) -> Result<ForwardResult>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -25,10 +26,10 @@ where
         handler.upstream_pool,
         ForwardRequest {
             request: handler.parsed,
+            request_id,
             headers: &handler.headers,
             body_plan: handler.body_plan,
-            binding: handler.transport.binding(),
-            offer: handler.transport.offer(),
+            transport: handler.transport,
             timeouts: &ForwardTimeouts {
                 connect: handler.app.settings.upstream_connect_timeout(),
                 request_io: handler.app.settings.request_body_idle_timeout(),

@@ -71,34 +71,14 @@ impl UpstreamPool {
         conn.mark_idle();
         if let Some((_evicted_key, mut evicted_conn)) = self.entries.push(key, conn) {
             evicted_conn.mark_active();
-            tokio::spawn(async move {
-                if let Err(err) = evicted_conn.shutdown(shutdown_timeout).await {
-                    debug!(
-                        host = %evicted_conn.host,
-                        port = evicted_conn.port,
-                        scheme = ?evicted_conn.scheme,
-                        error = %err,
-                        "failed to shutdown evicted upstream connection"
-                    );
-                }
-            });
+            tokio::spawn(evicted_conn.shutdown(shutdown_timeout));
         }
     }
 
-    pub(super) async fn shutdown_all(&mut self, timeout: Duration) -> Result<()> {
-        while let Some((_key, mut conn)) = self.entries.pop_lru() {
-            conn.mark_active();
-            if let Err(err) = conn.shutdown(timeout).await {
-                debug!(
-                    host = %conn.host,
-                    port = conn.port,
-                    scheme = ?conn.scheme,
-                    error = %err,
-                    "failed to shutdown cached upstream connection"
-                );
-            }
+    pub(super) async fn shutdown_all(&mut self, timeout: Duration) {
+        while let Some((_key, conn)) = self.entries.pop_lru() {
+            conn.shutdown(timeout).await;
         }
-        Ok(())
     }
 }
 
@@ -184,9 +164,11 @@ impl UpstreamConnection {
         })
     }
 
-    pub(super) async fn shutdown(&mut self, timeout: Duration) -> Result<()> {
+    pub(super) async fn shutdown(mut self, timeout: Duration) {
         self.mark_active();
-        shutdown_stream(&mut self.stream, timeout).await
+        if let Err(err) = shutdown_stream(&mut self.stream, timeout).await {
+            debug!(upstream_addr = %self.peer, error = %err, "failed to shut down upstream connection");
+        }
     }
 }
 

@@ -2088,17 +2088,25 @@ async fn websocket_origin(
         warmup_closed.notify_one();
         return Ok(());
     }
-    if head.starts_with("GET /opening/short ") {
+    if head.starts_with("GET /opening/short ") || head.starts_with("GET /opening/slow ") {
         tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\ndenied")
             .await?;
+        if head.starts_with("GET /opening/slow ") {
+            tls.flush().await?;
+            tokio::time::sleep(Duration::from_secs(121)).await;
+            tls.write_all(b"end").await?;
+        }
         tls.shutdown().await?;
         return Ok(());
     }
     if head.starts_with("GET /opening/") {
         tls.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await?;
         tls.flush().await?;
-        let _ = tls.read_u8().await;
-        return Ok(());
+        if head.starts_with("GET /opening/hints ") {
+            let _ = tls.read_u8().await;
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_secs(121)).await;
     }
     if head.starts_with("GET /unauthorized ") {
         tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\ndenied")
@@ -2243,6 +2251,7 @@ async fn websocket_fixture(request_total_timeout: u64) -> Result<WebSocketFixtur
             s.connect_tunnel_max_lifetime = 180;
             s.client_keepalive_idle_timeout = 240;
             s.response_header_timeout = 240;
+            s.response_body_idle_timeout = 240;
             s.request_total_timeout = request_total_timeout;
         })
         .spawn()
@@ -2395,7 +2404,14 @@ async fn websocket_handshake_enforces_both_policies_and_credential_limits() -> R
 async fn websocket_keeps_its_delegated_grant_across_policy_reload_until_expiry() -> Result<()> {
     let logs = LogCapture::new("info").await;
     let fixture = websocket_fixture(0).await?;
-    let mut tls = fixture.offer(true, "/credential").await?;
+    let outer = fixture
+        .harness
+        .reload(&fixture.clients, &fixture.policies)?;
+    let mut tls = inspected_client(&fixture.harness, &fixture.authority, true).await?;
+    let inner = fixture
+        .harness
+        .reload(&fixture.clients, &fixture.policies)?;
+    send_offer(&mut tls, &fixture.authority, true, "/credential").await?;
     read_switch(&mut tls).await?;
     check_origin_offer(&fixture.requests.lock().unwrap()[0], PROTECTED_VALUE);
     let credential_requests = fixture.services.credential_requests.lock().unwrap().clone();
@@ -2412,6 +2428,14 @@ async fn websocket_keeps_its_delegated_grant_across_policy_reload_until_expiry()
     assert_eq!(fixture.services.credential_calls.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     ping(&mut tls).await?;
+    assert!(
+        outer.upgrade().is_none(),
+        "CONNECT retained its policy snapshot"
+    );
+    assert!(
+        inner.upgrade().is_none(),
+        "the upgrade retained its policy snapshot"
+    );
     // The policy cache and credential both expire after 30 seconds.
     advance_clock(31).await;
     ping(&mut tls).await?;
@@ -2479,6 +2503,12 @@ async fn websocket_preserves_the_request_target_and_obeys_connection_limits() ->
     assert_websocket_closed(&mut tls).await?;
     let report = logs.wait_for("close_reason=\"max_lifetime\"").await?;
     assert!(
+        report.lines().any(|line| line.contains("path=\"/warmup\"")
+            && line.contains(&format!("authority=\"{authority}\""))
+            && line.contains("status=200")),
+        "{report}"
+    );
+    assert!(
         !report
             .lines()
             .any(|line| line.contains("status=502") && line.contains(authority)),
@@ -2499,18 +2529,57 @@ async fn websocket_preserves_the_request_target_and_obeys_connection_limits() ->
 }
 
 #[tokio::test]
-async fn websocket_opening_honors_delegated_expiry_and_counts_partial_http_responses() -> Result<()>
-{
+async fn websocket_expiry_denies_a_late_switch_but_allows_http_to_finish() -> Result<()> {
     let logs = LogCapture::new("info").await;
     let fixture = websocket_fixture(0).await?;
-    let mut tls = fixture.offer(true, "/opening/hints").await?;
+    let mut tls = fixture.offer(true, "/opening/late").await?;
     let head = read_until_double_crlf(&mut tls).await?;
     assert!(head.starts_with("HTTP/1.1 103"), "{head}");
-    advance_clock(121).await;
-    assert_websocket_closed(&mut tls).await?;
-    logs.wait_for("error_reason=\"authorization_expired\"")
+    advance_clock(122).await;
+    let response =
+        tokio::time::timeout(Duration::from_secs(2), read_until_double_crlf(&mut tls)).await??;
+    assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    let report = logs
+        .wait_for("error_reason=\"authorization_expired\"")
         .await?;
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("path=\"/opening/late\"")
+                && line.contains("status=403")
+                && line.contains("decision=\"DENY\"")
+                && line.contains("error_reason=\"authorization_expired\"")),
+        "{report}"
+    );
 
+    let mut tls = fixture.offer(true, "/opening/slow").await?;
+    let head = read_until_double_crlf(&mut tls).await?;
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+    let mut body = [0; 9];
+    tls.read_exact(&mut body[..6]).await?;
+    advance_clock(122).await;
+    tokio::time::timeout(Duration::from_secs(2), tls.read_exact(&mut body[6..])).await??;
+    assert_eq!(&body, b"deniedend");
+    assert_websocket_closed(&mut tls).await?;
+    let expected = format!("bytes_out={}", head.len() + body.len());
+    let report = logs.wait_for(&expected).await?;
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("path=\"/opening/slow\"")
+                && line.contains("status=401")
+                && line.contains("decision=\"ALLOW\"")
+                && line.contains(&expected)),
+        "{report}"
+    );
+    fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_opening_counts_partial_http_responses() -> Result<()> {
+    let logs = LogCapture::new("info").await;
+    let fixture = websocket_fixture(0).await?;
     let mut tls = fixture.offer(false, "/opening/short").await?;
     let head = read_until_double_crlf(&mut tls).await?;
     assert!(

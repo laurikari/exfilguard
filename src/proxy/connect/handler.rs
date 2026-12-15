@@ -21,43 +21,38 @@ use async_trait::async_trait;
 
 use super::{session::ConnectSession, target::parse_connect_target};
 
-pub(crate) struct ConnectRequest<'a, S> {
-    pub(crate) stream: S,
-    pub(crate) prefetched: Vec<u8>,
-    pub(crate) peer: SocketAddr,
-    pub(crate) target: &'a str,
-    pub(crate) snapshot: PolicySnapshot,
-    pub(crate) app: &'a AppContext,
-    pub(crate) request_bytes: usize,
-    pub(crate) start: Instant,
+pub(crate) struct ConnectRequest<S> {
+    pub stream: S,
+    pub peer: SocketAddr,
+    pub prefetched: Vec<u8>,
+    pub target: String,
+    pub request_bytes: usize,
+    pub start: Instant,
+    pub snapshot: PolicySnapshot,
+    pub client_session: std::sync::Arc<crate::authentication::ConnectionSession>,
 }
 
-/// Handles an incoming CONNECT request, delegating policy evaluation to the shared request
-/// pipeline and invoking splice/bump logic via the session handler.
 pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    ctx: ConnectRequest<'_, S>,
-    authorization_token: Option<std::sync::Arc<crate::authorization::AuthorizationToken>>,
-    client_session: std::sync::Arc<crate::authentication::ConnectionSession>,
+    request: ConnectRequest<S>,
+    app: &AppContext,
 ) -> Result<()> {
     let ConnectRequest {
-        stream,
+        mut stream,
         prefetched,
         peer,
         target,
         snapshot,
-        app,
         request_bytes,
         start,
-    } = ctx;
+        client_session,
+    } = request;
     let response_timeout = app.settings.response_body_idle_timeout();
-    let mut stream = Some(stream);
-    let mut prefetched = Some(prefetched);
-    let parsed_target = match parse_connect_target(target) {
+    let parsed_target = match parse_connect_target(&target) {
         Ok(parsed) => parsed,
         Err(_) => {
             warn!(peer = %peer, "invalid CONNECT target");
             respond_invalid_connect_target(
-                stream.as_mut().expect("stream present"),
+                &mut stream,
                 peer,
                 response_timeout,
                 request_bytes as u64,
@@ -70,7 +65,7 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
 
     let mut session = ConnectSession::new(
         peer,
-        target.to_string(),
+        target,
         parsed_target,
         request_bytes as u64,
         start,
@@ -90,36 +85,53 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         client_name: client_session.client_name(),
     };
 
-    let mut handler = ConnectRequestHandler {
-        session: &mut session,
-        stream: &mut stream,
-        prefetched: &mut prefetched,
-        app,
-        peer,
-        snapshot: &snapshot,
-        parsed_request: &parsed_request,
-    };
-    let policy_authorization_token = authorization_token.clone();
-
-    request_pipeline::process_request(
+    let authorization_token = client_session.authorization_token();
+    let action = request_pipeline::process_request(
         peer,
         &parsed_request,
         &snapshot,
         app.authorization
             .as_deref()
-            .map(|authorization| (authorization, policy_authorization_token.as_ref())),
+            .map(|services| (services, authorization_token.as_ref())),
         None,
         app.settings.log_queries,
         PolicyLogConfig::connect_tunnel(),
-        &mut handler,
+        &mut ConnectRequestHandler {
+            session: &session,
+            stream: &mut stream,
+            app,
+            peer,
+            snapshot: &snapshot,
+            parsed_request: &parsed_request,
+        },
     )
-    .await
+    .await?;
+    // The transport can outlive many policy generations.
+    drop(snapshot);
+    match action {
+        ConnectAction::Tunnel(outcome) => {
+            session
+                .process_tunnel_allow(stream, prefetched, outcome.decision, outcome.log, app)
+                .await
+        }
+        ConnectAction::Inspect(outcome) => {
+            session
+                .process_tls_bump_preflight(stream, prefetched, outcome.client, outcome.log, app)
+                .await
+        }
+        ConnectAction::Responded => Ok(()),
+    }
+}
+
+enum ConnectAction<'req> {
+    Tunnel(policy_eval::AllowOutcome<'req>),
+    Inspect(policy_eval::TlsBumpPreflightOutcome<'req>),
+    Responded,
 }
 
 struct ConnectRequestHandler<'a, S> {
-    session: &'a mut ConnectSession,
-    stream: &'a mut Option<S>,
-    prefetched: &'a mut Option<Vec<u8>>,
+    session: &'a ConnectSession,
+    stream: &'a mut S,
     app: &'a AppContext,
     peer: SocketAddr,
     snapshot: &'a PolicySnapshot,
@@ -127,34 +139,30 @@ struct ConnectRequestHandler<'a, S> {
 }
 
 #[async_trait]
-impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler
-    for ConnectRequestHandler<'a, S>
+impl<'req, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler<'req>
+    for ConnectRequestHandler<'_, S>
 {
-    type Output = ();
+    type Output = ConnectAction<'req>;
 
-    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'_>) -> Result<Self::Output> {
-        let stream = self.stream.take().expect("stream present");
-        let prefetched = self.prefetched.take().expect("prefetched bytes present");
-        let policy_eval::AllowOutcome { decision, log } = outcome;
-        self.session
-            .process_tunnel_allow(stream, prefetched, decision, log, self.app)
-            .await
+    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {
+        Ok(ConnectAction::Tunnel(outcome))
     }
 
-    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'_>) -> Result<Self::Output> {
+    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'req>) -> Result<Self::Output> {
         self.session
             .respond_policy_deny(
-                self.stream.as_mut().expect("stream present"),
+                self.stream,
                 &outcome.decision,
                 &outcome.log,
                 EffectiveMode::Tunnel,
             )
-            .await
+            .await?;
+        Ok(ConnectAction::Responded)
     }
 
     async fn on_default_deny(
         &mut self,
-        outcome: policy_eval::DefaultDenyOutcome<'_>,
+        outcome: policy_eval::DefaultDenyOutcome<'req>,
     ) -> Result<Self::Output> {
         let request = self.parsed_request.as_policy_request();
         if self
@@ -169,18 +177,12 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler
             self.parsed_request.client_name.as_deref(),
             &request,
         ) {
-            let stream = self.stream.take().expect("stream present");
-            let prefetched = self.prefetched.take().expect("prefetched bytes present");
-            return self
-                .session
-                .process_tls_bump_preflight(
-                    stream,
-                    prefetched,
-                    preflight.client,
-                    outcome.log,
-                    self.app,
-                )
-                .await;
+            return Ok(ConnectAction::Inspect(
+                policy_eval::TlsBumpPreflightOutcome {
+                    client: preflight.client,
+                    log: outcome.log,
+                },
+            ));
         }
         if self.snapshot.authentication_available(self.peer.ip())
             && self
@@ -197,28 +199,24 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler
 
     async fn on_tls_bump_preflight(
         &mut self,
-        outcome: policy_eval::TlsBumpPreflightOutcome<'_>,
+        outcome: policy_eval::TlsBumpPreflightOutcome<'req>,
     ) -> Result<Self::Output> {
-        let stream = self.stream.take().expect("stream present");
-        let prefetched = self.prefetched.take().expect("prefetched bytes present");
-        self.session
-            .process_tls_bump_preflight(stream, prefetched, outcome.client, outcome.log, self.app)
-            .await
+        Ok(ConnectAction::Inspect(outcome))
     }
 
     async fn on_auth_deny(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
+        log: policy_eval::RequestLogContext<'req>,
     ) -> Result<Self::Output> {
         self.respond_auth_deny(log).await
     }
 
     async fn on_authorization_service_error(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
+        log: policy_eval::RequestLogContext<'req>,
     ) -> Result<Self::Output> {
         respond_with_access_log(
-            self.stream.as_mut().expect("stream present"),
+            self.stream,
             StatusCode::BAD_GATEWAY,
             None,
             b"authorization service failed\r\n",
@@ -231,32 +229,38 @@ impl<'a, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler
                 .decision("ERROR")
                 .error_reason("authorization_service_failed"),
         )
-        .await
+        .await?;
+        Ok(ConnectAction::Responded)
     }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectRequestHandler<'_, S> {
-    async fn respond_preflight_denial(
+    async fn respond_preflight_denial<'req>(
         &mut self,
-        log: policy_eval::RequestLogContext<'_>,
-    ) -> Result<()> {
-        let stream = self.stream.as_mut().expect("stream present");
+        log: policy_eval::RequestLogContext<'req>,
+    ) -> Result<ConnectAction<'req>> {
         if let Some(deny) =
             policy_eval::tls_bump_denial_response(self.snapshot, self.peer, self.parsed_request)
         {
             crate::metrics::record_rule_hit(deny.rule.as_ref());
-            return self
-                .session
-                .respond_policy_deny(stream, &deny, &log, EffectiveMode::Bump)
-                .await;
+            self.session
+                .respond_policy_deny(self.stream, &deny, &log, EffectiveMode::Bump)
+                .await?;
+        } else {
+            self.session
+                .respond_default_denial(self.stream, &log)
+                .await?;
         }
-        self.session.respond_default_denial(stream, &log).await
+        Ok(ConnectAction::Responded)
     }
 
-    async fn respond_auth_deny(&mut self, log: policy_eval::RequestLogContext<'_>) -> Result<()> {
+    async fn respond_auth_deny<'req>(
+        &mut self,
+        log: policy_eval::RequestLogContext<'req>,
+    ) -> Result<ConnectAction<'req>> {
         let challenges = crate::authentication::challenges(self.snapshot, self.peer.ip());
         respond_with_access_log(
-            self.stream.as_mut().expect("stream present"),
+            self.stream,
             StatusCode::PROXY_AUTHENTICATION_REQUIRED,
             None,
             b"proxy authentication required\r\n",
@@ -269,7 +273,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectRequestHandler<'
                 .decision("DENY")
                 .error_reason("proxy_authentication"),
         )
-        .await
+        .await?;
+        Ok(ConnectAction::Responded)
     }
 }
 

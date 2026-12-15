@@ -14,10 +14,10 @@ use crate::{
     logging::AccessLogBuilder,
     proxy::{
         AppContext,
-        forward_error::{classify_forward_error, log_forward_error},
+        forward_error::report_forward_error,
         http::respond_with_access_log,
         policy_eval::{AllowDecision, DenyDecision, RequestLogContext},
-        policy_response::{self, ForwardErrorSpec, ForwardOutcome},
+        policy_response::{self, ForwardErrorSpec},
         request::{EffectiveMode, RequestFlowContext},
     },
 };
@@ -279,27 +279,20 @@ impl ConnectSession {
 
     async fn handle_splice_path<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
-        stream: S,
+        mut stream: S,
         prefetched: Vec<u8>,
         allow: AllowDecision,
         log: RequestLogContext<'_>,
         resolved: ResolvedTarget,
         app: &AppContext,
     ) -> Result<()> {
-        let mut stream_holder = Some(stream);
-        let splice_result = self
-            .run_splice(
-                stream_holder.as_mut().expect("CONNECT stream present"),
-                &prefetched,
-                &resolved,
-                &allow,
-                &log,
-                app,
-            )
-            .await;
-        if let Err(err) = splice_result.as_ref()
-            && let Some(committed) = err.downcast_ref::<ConnectTunnelCommittedError>()
-        {
+        let Err(err) = self
+            .run_splice(&mut stream, &prefetched, &resolved, &allow, &log, app)
+            .await
+        else {
+            return Ok(());
+        };
+        if let Some(committed) = err.downcast_ref::<ConnectTunnelCommittedError>() {
             crate::metrics::record_upstream_error("other");
             warn!(
                 peer = %self.peer,
@@ -330,26 +323,17 @@ impl ConnectSession {
                 .log();
             // The downstream stream may now contain arbitrary tunneled bytes.
             // Dropping it is the only protocol-safe response to a later error.
-            drop(stream_holder.take());
             return Ok(());
         }
-        let stream_for_error = stream_holder;
-        match policy_response::handle_forward_result(&allow, log, splice_result).await? {
-            ForwardOutcome::Completed(()) => Ok(()),
-            ForwardOutcome::Responded(ctx) => {
-                if let Some(mut stream) = stream_for_error {
-                    self.respond_forward_error(
-                        &mut stream,
-                        ctx.spec,
-                        ctx.log,
-                        ctx.decision,
-                        &ctx.error_detail,
-                    )
-                    .await?;
-                }
-                Ok(())
-            }
-        }
+        let kind = report_forward_error(&log, &err);
+        self.respond_forward_error(
+            &mut stream,
+            policy_response::forward_error_spec(&kind),
+            log,
+            allow,
+            &err.to_string(),
+        )
+        .await
     }
 
     async fn handle_bump_preflight_path<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -367,9 +351,7 @@ impl ConnectSession {
         match bump_result {
             Ok(()) => Ok(()),
             Err(err) => {
-                let kind = classify_forward_error(&err);
-                crate::metrics::record_upstream_error(kind.as_metric_label());
-                log_forward_error(&kind, &log, &err);
+                let kind = report_forward_error(&log, &err);
                 self.log_bump_preflight_error(
                     policy_response::forward_error_spec(&kind),
                     client.as_ref(),
@@ -500,6 +482,7 @@ impl ConnectSession {
 
     fn access_log_builder(&self) -> AccessLogBuilder {
         AccessLogBuilder::for_connect(self.peer, self.parsed.host.clone(), self.target.clone())
+            .authority(&self.target)
             .session_id(self.session_id.as_ref())
     }
 

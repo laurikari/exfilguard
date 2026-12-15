@@ -314,14 +314,15 @@ delegated policy keeps the default refusal rather than borrowing a local deny
 that did not block it.
 
 Inspected HTTP/1 accepts both origin-form targets and absolute HTTPS URIs.
-Every inspected HTTP/1 or HTTP/2 request must match the CONNECT host and
-effective port and retain the HTTPS scheme before policy evaluation or cache
-lookup. Host comparison uses the canonical destination identity, while
-forwarding preserves the original authority and path/query spelling; absolute
-HTTP/1 targets are sent upstream in origin-form. A conflicting Host header is
-rejected instead of silently changing its meaning. This supports signed
-requests from clients that send absolute-form inside TLS without allowing the
-session to change destinations or bypass inner method/path policy.
+The proxy validates the HTTPS scheme, CONNECT host and effective port of
+every inspected HTTP/1 or HTTP/2 request before policy evaluation or cache
+lookup. After validation, an HTTP/1.1 WebSocket offer uses the WSS scheme for
+policy and delegated authorization. Host comparison uses the canonical
+destination identity. Forwarding preserves the original authority and
+path/query spelling and sends absolute HTTP/1 targets upstream in origin-form.
+The proxy rejects conflicting Host headers. This supports signed requests
+from clients that send absolute-form inside TLS without allowing the session
+to change destinations or bypass inner method/path policy.
 
 In `tunnel` mode, ExfilGuard may open a CONNECT tunnel and leave the payload
 alone.
@@ -737,11 +738,14 @@ bidirectional session at the bound endpoint. One session can carry multiple
 application operations. Operators delegate those operations to the endpoint and
 its credential. The handshake uses ordinary HTTP forwarding, including
 delegated authorization and credential preparation, on a dedicated connection.
-Only a validated 101 ends HTTP processing and starts an opaque relay. A policy
-reload affects subsequent requests. As with other accepted requests, an
-in-progress handshake or session keeps its authorization. Delegated policy
-expiry and client revocation still close the connection. The relay uses the
-tunnel idle limit and shares the inspected connection's maximum lifetime.
+Only a validated 101 starts an opaque relay. The proxy checks the delegated
+grant immediately before committing the switch and closes the relay at the
+same deadline. Other responses follow ordinary HTTP timeouts and accounting,
+even if the grant expires during the response. A policy reload affects
+subsequent requests. Accepted sessions release their policy snapshots and
+continue until client revocation, grant expiry or normal connection closure.
+The relay uses the tunnel idle limit and shares the inspected connection's
+maximum lifetime.
 Other HTTP/1.1 upgrades receive 501 after client authentication. Established
 CONNECT tunnels remain opaque.
 

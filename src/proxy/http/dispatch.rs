@@ -11,15 +11,13 @@ use crate::logging::AccessLogBuilder;
 use crate::proxy::relay::{RelayIdleTimeout, relay_counted};
 
 use crate::proxy::AppContext;
-use crate::proxy::connect::ResolvedTarget;
+use crate::proxy::connect::{ConnectRequest, ResolvedTarget};
 use crate::proxy::request::{RequestFlowContext, request_target_for_log, scheme_name};
 
 use super::codec::{Http1RequestHead, read_http1_request_head};
-use super::pipeline::{
-    ClientDisposition, RequestContext, RequestTransport, WebSocketSession, handle_non_connect,
-    respond_with_access_log, wait_for_expiry,
-};
+use super::pipeline::{RequestContext, handle_non_connect, respond_with_access_log};
 use super::upstream::UpstreamPool;
+use super::{ClientDisposition, RequestTransport, WebSocketSession};
 
 pub(super) struct HttpLoopOptions {
     pub allow_connect: bool,
@@ -32,17 +30,6 @@ pub(super) struct HttpLoopOptions {
 pub(super) enum LoopOutcome<S> {
     Completed,
     Connect(ConnectRequest<S>),
-}
-
-pub(super) struct ConnectRequest<S> {
-    pub stream: S,
-    pub prefetched: Vec<u8>,
-    pub target: String,
-    pub request_bytes: usize,
-    pub start: Instant,
-    pub snapshot: crate::policy::matcher::PolicySnapshot,
-    pub authorization_token: Option<std::sync::Arc<crate::authorization::AuthorizationToken>>,
-    pub client_session: std::sync::Arc<crate::authentication::ConnectionSession>,
 }
 
 pub(super) async fn serve_http_loop<S>(
@@ -117,11 +104,10 @@ where
             header_bytes,
         } = request_head;
 
-        let snapshot = app.policies.snapshot();
         let was_bound = client_session.client_name().is_some();
         let authentication = client_session
             .authenticate(
-                &snapshot,
+                &app.policies.snapshot(),
                 peer.ip(),
                 headers
                     .proxy_authorizations()
@@ -178,7 +164,6 @@ where
         if !was_bound {
             crate::metrics::record_authentication("success");
         }
-        let authorization_token = client_session.authorization_token();
         let transport = if headers.requests_upgrade() {
             let Some((binding, offer)) = binding.and_then(|binding| {
                 super::codec::WebSocketOffer::parse(&method, &headers).map(|offer| (binding, offer))
@@ -226,16 +211,16 @@ where
             let stream = reader.into_inner();
             upstream_pool
                 .shutdown_all(app.settings.response_body_idle_timeout())
-                .await?;
+                .await;
             return Ok(LoopOutcome::Connect(ConnectRequest {
                 stream,
+                peer,
                 prefetched,
                 target,
                 request_bytes,
                 start: header_start,
                 snapshot,
-                authorization_token,
-                client_session: client_session.clone(),
+                client_session,
             }));
         }
 
@@ -252,7 +237,7 @@ where
             start,
             fallback_scheme,
             snapshot,
-            authorization_token,
+            authorization_token: client_session.authorization_token(),
             client_name: client_session.client_name(),
         };
 
@@ -272,7 +257,7 @@ where
                 // The connection will never serve another HTTP request.
                 drop(upstream_pool);
                 // Keep both relay buffers out of the ordinary HTTP loop future.
-                Box::pin(relay_websocket(&mut reader, session, app)).await;
+                Box::pin(relay_websocket(&mut reader, *session, app)).await;
                 let _ = tokio::time::timeout(response_timeout, reader.get_mut().shutdown()).await;
                 return Ok(LoopOutcome::Completed);
             }
@@ -281,7 +266,7 @@ where
 
     upstream_pool
         .shutdown_all(app.settings.response_body_idle_timeout())
-        .await?;
+        .await;
     let _ = tokio::time::timeout(
         app.settings.response_body_idle_timeout(),
         reader.get_mut().shutdown(),
@@ -290,20 +275,24 @@ where
     Ok(LoopOutcome::Completed)
 }
 
+async fn wait_for_expiry(expires_at: Option<tokio::time::Instant>) {
+    match expires_at {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn relay_websocket<S: AsyncRead + AsyncWrite + Unpin>(
     client: &mut BufReader<S>,
     session: WebSocketSession,
     app: &AppContext,
 ) {
     let WebSocketSession {
-        upstream,
+        mut connection,
+        prefetched,
         request_id,
         expires_at,
     } = session;
-    let super::forward::UpgradedConnection {
-        mut connection,
-        prefetched,
-    } = *upstream;
     let mut origin = PrefixedIo::new(&mut connection.stream, prefetched);
     let mut bytes = (0, 0);
     let start = Instant::now();

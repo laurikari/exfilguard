@@ -379,8 +379,10 @@ in both directions and the endpoint enforces operation-level permissions.
 
 A policy reload applies to new requests. Removing the matching allow leaves
 an already authorized handshake or open session running. Revoking the client
-identity or reaching the delegated policy's expiry closes the connection,
-including during the handshake.
+identity closes the connection. If the delegated policy has expired when
+ExfilGuard is ready to forward a valid 101, it returns 403 instead. Other
+HTTP responses can finish normally. An open WebSocket closes at the delegated
+policy's expiry.
 
 The connection counts against the client's connection limit. HTTP request
 timeouts apply through the handshake. After a successful switch,

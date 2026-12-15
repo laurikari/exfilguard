@@ -16,28 +16,6 @@ pub(crate) async fn handle_http<S: AsyncRead + AsyncWrite + Unpin + Send + 'stat
     app: AppContext,
     session: std::sync::Arc<crate::authentication::ConnectionSession>,
 ) -> Result<()> {
-    serve_plain_http(stream, peer, app, session).await
-}
-
-pub async fn handle_decrypted_https<S>(
-    stream: S,
-    peer: SocketAddr,
-    app: AppContext,
-    connect_binding: Option<ResolvedTarget>,
-    flow_context: Option<RequestFlowContext>,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    serve_bumped_connection(stream, peer, app, connect_binding, flow_context).await
-}
-
-async fn serve_plain_http<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    stream: S,
-    peer: SocketAddr,
-    app: AppContext,
-    session: std::sync::Arc<crate::authentication::ConnectionSession>,
-) -> Result<()> {
     match dispatch::serve_http_loop(
         stream,
         peer,
@@ -47,33 +25,17 @@ async fn serve_plain_http<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             fallback_scheme: Scheme::Http,
             connect_binding: None,
             flow_context: None,
-            client_session: session.clone(),
+            client_session: session,
         },
     )
     .await?
     {
         LoopOutcome::Completed => Ok(()),
-        LoopOutcome::Connect(connect) => {
-            connect::handle_connect(
-                connect::ConnectRequest {
-                    stream: connect.stream,
-                    prefetched: connect.prefetched,
-                    peer,
-                    target: connect.target.as_str(),
-                    snapshot: connect.snapshot,
-                    app: &app,
-                    request_bytes: connect.request_bytes,
-                    start: connect.start,
-                },
-                connect.authorization_token,
-                connect.client_session,
-            )
-            .await
-        }
+        LoopOutcome::Connect(request) => connect::handle_connect(request, &app).await,
     }
 }
 
-async fn serve_bumped_connection<S>(
+pub async fn handle_decrypted_https<S>(
     stream: S,
     peer: SocketAddr,
     app: AppContext,

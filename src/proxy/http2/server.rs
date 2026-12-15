@@ -26,7 +26,7 @@ use crate::{
         allow_log::{AllowLogStats, log_allow_success},
         cache::HttpCache,
         connect::ResolvedTarget,
-        forward_error::{ForwardErrorKind, classify_forward_error, log_forward_error},
+        forward_error::{ForwardErrorKind, report_forward_error},
         forward_limits::{
             AllowLogTracker, RequestDeadline, ResponseProgress, validate_declared_body_size,
         },
@@ -744,12 +744,9 @@ impl Http2RequestHandler {
         log: RequestLogContext<'_>,
         err: anyhow::Error,
     ) -> Result<()> {
-        let kind = classify_forward_error(&err);
+        let kind = report_forward_error(&log, &err);
         let should_disconnect = Self::should_disconnect_on_forward_error(&kind);
         let error_detail = err.to_string();
-
-        crate::metrics::record_upstream_error(kind.as_metric_label());
-        log_forward_error(&kind, &log, &err);
 
         if matches!(
             kind,
@@ -798,10 +795,10 @@ fn credential_body_buffer_limit(declared: Option<usize>, maximum: usize) -> Resu
 }
 
 #[async_trait]
-impl RequestHandler for Http2RequestHandler {
+impl<'req> RequestHandler<'req> for Http2RequestHandler {
     type Output = ();
 
-    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'_>) -> Result<Self::Output> {
+    async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {
         let policy_eval::AllowOutcome { decision, log } = outcome;
 
         let deadline = self.ctx.request_deadline;
@@ -879,18 +876,18 @@ impl RequestHandler for Http2RequestHandler {
         }
     }
 
-    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'_>) -> Result<Self::Output> {
+    async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'req>) -> Result<Self::Output> {
         self.ctx.handle_deny(outcome).await
     }
 
     async fn on_default_deny(
         &mut self,
-        outcome: policy_eval::DefaultDenyOutcome<'_>,
+        outcome: policy_eval::DefaultDenyOutcome<'req>,
     ) -> Result<Self::Output> {
         self.ctx.handle_default_deny(outcome).await
     }
 
-    async fn on_auth_deny(&mut self, log: RequestLogContext<'_>) -> Result<Self::Output> {
+    async fn on_auth_deny(&mut self, log: RequestLogContext<'req>) -> Result<Self::Output> {
         let challenges = crate::authentication::challenges(&self.ctx.snapshot, self.ctx.peer.ip());
         send_error_response(
             &mut self.ctx.respond,
@@ -914,7 +911,7 @@ impl RequestHandler for Http2RequestHandler {
 
     async fn on_authorization_service_error(
         &mut self,
-        log: RequestLogContext<'_>,
+        log: RequestLogContext<'req>,
     ) -> Result<Self::Output> {
         send_error_response(
             &mut self.ctx.respond,
@@ -936,7 +933,7 @@ impl RequestHandler for Http2RequestHandler {
         Ok(())
     }
 
-    async fn on_request_timeout(&mut self, log: RequestLogContext<'_>) -> Result<Self::Output> {
+    async fn on_request_timeout(&mut self, log: RequestLogContext<'req>) -> Result<Self::Output> {
         send_error_response(
             &mut self.ctx.respond,
             http::StatusCode::GATEWAY_TIMEOUT,

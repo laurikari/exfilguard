@@ -259,9 +259,10 @@ impl ParsedRequest {
             .method(self.method.as_str())
             .scheme(scheme_name(self.scheme))
             .host(self.host.clone())
+            .authority(self.authority_host())
             .path(path);
         if self.scheme == Scheme::Wss {
-            log.authority(self.authority_host()).transport("websocket")
+            log.transport("websocket")
         } else {
             log
         }

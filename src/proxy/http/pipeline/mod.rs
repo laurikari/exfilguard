@@ -11,48 +11,10 @@ use http::Method;
 use crate::config::Scheme;
 
 use super::codec::Http1HeaderAccumulator;
+use super::{ClientDisposition, RequestTransport};
 
 pub(super) use parse::handle_non_connect;
 pub use respond::{respond_with_access_log, shutdown_stream};
-
-pub(super) type ClientDisposition = super::forward::Disposition<WebSocketSession>;
-
-pub(super) struct WebSocketSession {
-    pub upstream: Box<super::forward::UpgradedConnection>,
-    pub request_id: String,
-    pub expires_at: Option<tokio::time::Instant>,
-}
-
-pub(super) async fn wait_for_expiry(expires_at: Option<tokio::time::Instant>) {
-    match expires_at {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
-    }
-}
-
-pub(super) enum RequestTransport<'a> {
-    Http(Option<&'a crate::proxy::connect::ResolvedTarget>),
-    WebSocket {
-        binding: &'a crate::proxy::connect::ResolvedTarget,
-        offer: super::codec::WebSocketOffer,
-    },
-}
-
-impl RequestTransport<'_> {
-    fn offer(&self) -> Option<&super::codec::WebSocketOffer> {
-        match self {
-            Self::Http(_) => None,
-            Self::WebSocket { offer, .. } => Some(offer),
-        }
-    }
-
-    fn binding(&self) -> Option<&crate::proxy::connect::ResolvedTarget> {
-        match self {
-            Self::Http(binding) => *binding,
-            Self::WebSocket { binding, .. } => Some(binding),
-        }
-    }
-}
 
 pub(super) struct RequestContext<'a> {
     pub transport: RequestTransport<'a>,
