@@ -25,14 +25,13 @@ use crate::{
         AppContext,
         allow_log::{AllowLogStats, log_allow_success},
         cache::HttpCache,
-        connect::ResolvedTarget,
+        connect::InspectedConnection,
         forward_error::{ForwardErrorKind, report_forward_error},
         forward_limits::{
             AllowLogTracker, RequestDeadline, ResponseProgress, validate_declared_body_size,
         },
         policy_eval::{self, AllowDecision, PolicyLogConfig, RequestLogContext},
         policy_response::{self, ForwardErrorSpec},
-        request::RequestFlowContext,
         request_pipeline::{self, RequestHandler},
     },
 };
@@ -50,26 +49,17 @@ use super::{
     upstream::{Http2Upstream, PrimedHttp2Upstream},
 };
 
-pub async fn serve_bumped_http2<S>(
+pub(crate) async fn serve_bumped_http2<S>(
     stream: TlsStream<S>,
     peer: SocketAddr,
     app: AppContext,
-    connect_binding: ResolvedTarget,
+    inspected: InspectedConnection,
     primed_upstream: Option<PrimedHttp2Upstream>,
-    flow_context: RequestFlowContext,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let mut service = Http2BumpService::new(
-        stream,
-        peer,
-        app,
-        connect_binding,
-        primed_upstream,
-        flow_context,
-    )
-    .await?;
+    let mut service = Http2BumpService::new(stream, peer, app, inspected, primed_upstream).await?;
     service.run().await
 }
 
@@ -79,8 +69,7 @@ struct Http2BumpService<S> {
     connection: server::Connection<TlsStream<S>, Bytes>,
     upstream: Arc<Mutex<Http2Upstream>>,
     upstream_closed: watch::Receiver<bool>,
-    connect_binding: ResolvedTarget,
-    flow_context: RequestFlowContext,
+    inspected: InspectedConnection,
     request_slots: Arc<Semaphore>,
     window: Arc<Window>,
     controller: Controller,
@@ -94,9 +83,8 @@ where
         stream: TlsStream<S>,
         peer: SocketAddr,
         app: AppContext,
-        connect_binding: ResolvedTarget,
+        inspected: InspectedConnection,
         primed_upstream: Option<PrimedHttp2Upstream>,
-        flow_context: RequestFlowContext,
     ) -> Result<Self> {
         let (window, upstream_window) = app.http2_windows.session(&app.settings)?;
         let mut connection = handshake_downstream(
@@ -114,7 +102,7 @@ where
         );
         let upstream = Http2Upstream::new(
             app.clone(),
-            connect_binding.clone(),
+            inspected.binding.clone(),
             primed_upstream,
             upstream_window,
         );
@@ -128,8 +116,7 @@ where
             connection,
             upstream: Arc::new(Mutex::new(upstream)),
             upstream_closed,
-            connect_binding,
-            flow_context,
+            inspected,
             request_slots,
             window,
             controller,
@@ -190,8 +177,7 @@ where
                             let peer = self.peer;
                             let app = self.app.clone();
                             let upstream = self.upstream.clone();
-                            let flow_context = self.flow_context.clone();
-                            let connect_binding = self.connect_binding.clone();
+                            let inspected = self.inspected.clone();
                             let permit = self
                                 .request_slots
                                 .clone()
@@ -207,8 +193,7 @@ where
                                         peer,
                                         app,
                                         upstream,
-                                        flow_context,
-                                        connect_binding,
+                                        inspected,
                                     )
                                     .await
                                 {
@@ -289,8 +274,7 @@ async fn process_downstream_request(
     peer: SocketAddr,
     app: AppContext,
     upstream: Arc<Mutex<Http2Upstream>>,
-    flow_context: RequestFlowContext,
-    connect_binding: ResolvedTarget,
+    inspected: InspectedConnection,
 ) -> Result<()> {
     let _stream_guard = crate::metrics::track_http2_stream();
     let start = Instant::now();
@@ -313,10 +297,7 @@ async fn process_downstream_request(
     }
 
     let snapshot = app.policies.snapshot();
-    let session = flow_context
-        .client_session
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("inspected HTTP/2 has no client session"))?;
+    let session = &inspected.client_session;
     if let Err(error) = session
         .authenticate(
             &snapshot,
@@ -363,7 +344,7 @@ async fn process_downstream_request(
                     .unwrap_or("/"),
                 app.settings.log_queries,
             ))
-            .apply_flow_context(Some(&flow_context), request.method().as_str())
+            .apply_flow_context(Some(&inspected.flow), request.method().as_str())
             .status(status)
             .decision("DENY")
             .error_reason(if busy {
@@ -379,7 +360,7 @@ async fn process_downstream_request(
         return Ok(());
     }
     let max_request_header_size = app.settings.max_request_header_size;
-    let (meta, body) = match sanitize_request(request, max_request_header_size, &flow_context) {
+    let (meta, body) = match sanitize_request(request, max_request_header_size) {
         Ok(result) => result,
         Err(err) => {
             warn!(
@@ -399,7 +380,7 @@ async fn process_downstream_request(
         }
     };
     let ctx = DownstreamRequestCtx::new(meta, body, respond, peer, snapshot, start, &app);
-    ctx.handle(upstream, &connect_binding).await
+    ctx.handle(upstream, inspected).await
 }
 
 struct DownstreamRequestCtx {
@@ -420,7 +401,6 @@ struct DownstreamRequestCtx {
     cache: Option<Arc<HttpCache>>,
     log_tracker: AllowLogTracker,
     authorization: Option<Arc<crate::authorization::AuthorizationServices>>,
-    authorization_token: Option<Arc<crate::authorization::AuthorizationToken>>,
 }
 
 impl DownstreamRequestCtx {
@@ -435,10 +415,6 @@ impl DownstreamRequestCtx {
     ) -> Self {
         let log_queries = app.settings.log_queries;
         let request_base = meta.request_line_bytes + meta.header_bytes as u64;
-        let authorization_token = meta
-            .parsed
-            .flow_context()
-            .and_then(|flow| flow.authorization_token.clone());
         Self {
             peer,
             meta,
@@ -457,16 +433,17 @@ impl DownstreamRequestCtx {
             cache: app.cache.clone(),
             log_tracker: AllowLogTracker::new(request_base, start),
             authorization: app.authorization.clone(),
-            authorization_token,
         }
     }
 
     async fn handle(
         mut self,
         upstream: Arc<Mutex<Http2Upstream>>,
-        connect_binding: &ResolvedTarget,
+        inspected: InspectedConnection,
     ) -> Result<()> {
-        if let Err(err) = connect_binding.validate_request(&self.meta.parsed) {
+        self.meta.parsed.flow = Some(inspected.flow);
+        self.meta.parsed.client_name = inspected.client_session.client_name();
+        if let Err(err) = inspected.binding.validate_request(&self.meta.parsed) {
             let status = http::StatusCode::MISDIRECTED_REQUEST;
             let body = "misdirected request";
             warn!(peer = %self.peer, error = %err, "HTTP/2 request does not match CONNECT target");
@@ -493,7 +470,7 @@ impl DownstreamRequestCtx {
         let snapshot = self.snapshot.clone();
         let parsed_for_policy = self.meta.parsed.clone();
         let authorization = self.authorization.clone();
-        let authorization_token = self.authorization_token.clone();
+        let authorization_token = inspected.client_session.authorization_token();
         let mut handler = Http2RequestHandler {
             ctx: self,
             upstream,

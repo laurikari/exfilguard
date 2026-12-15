@@ -50,8 +50,6 @@ pub struct RequestFlowContext {
     pub session_id: Arc<str>,
     pub outer_method: Arc<str>,
     pub effective_mode: EffectiveMode,
-    pub(crate) authorization_token: Option<Arc<crate::authorization::AuthorizationToken>>,
-    pub(crate) client_session: Option<Arc<crate::authentication::ConnectionSession>>,
 }
 
 /// Parse an HTTP/1.1 request target with separate raw forwarding and canonical policy paths.
@@ -275,14 +273,6 @@ impl ParsedRequest {
     /// Return the canonical path used for policy evaluation.
     pub fn policy_path(&self) -> &str {
         &self.policy_path
-    }
-
-    pub fn set_flow_context(&mut self, flow: RequestFlowContext) {
-        self.client_name = flow
-            .client_session
-            .as_ref()
-            .and_then(|session| session.client_name());
-        self.flow = Some(flow);
     }
 
     pub fn flow_context(&self) -> Option<&RequestFlowContext> {

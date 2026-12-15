@@ -29,6 +29,14 @@ use super::{
     target::ConnectTarget,
 };
 
+/// The client identity and destination are fixed by the outer CONNECT.
+#[derive(Clone)]
+pub(crate) struct InspectedConnection {
+    pub binding: ResolvedTarget,
+    pub client_session: Arc<crate::authentication::ConnectionSession>,
+    pub flow: RequestFlowContext,
+}
+
 /// Manages the state and lifecycle of a CONNECT tunnel.
 ///
 /// A session is responsible for:
@@ -85,13 +93,15 @@ impl ConnectSession {
         self.start.elapsed()
     }
 
-    pub fn bump_flow_context(&self) -> RequestFlowContext {
-        RequestFlowContext {
-            session_id: self.session_id.clone(),
-            outer_method: Arc::<str>::from("CONNECT"),
-            effective_mode: EffectiveMode::Bump,
-            authorization_token: self.client_session.authorization_token(),
-            client_session: Some(self.client_session.clone()),
+    fn inspected_connection(&self, binding: ResolvedTarget) -> InspectedConnection {
+        InspectedConnection {
+            binding,
+            client_session: self.client_session.clone(),
+            flow: RequestFlowContext {
+                session_id: self.session_id.clone(),
+                outer_method: Arc::<str>::from("CONNECT"),
+                effective_mode: EffectiveMode::Bump,
+            },
         }
     }
 
@@ -253,10 +263,9 @@ impl ConnectSession {
         let bump_stats = handle_bump(
             stream,
             &self.parsed,
-            resolved,
+            self.inspected_connection(resolved),
             app,
             self.peer,
-            self.bump_flow_context(),
         )
         .await?;
         self.access_log_builder()

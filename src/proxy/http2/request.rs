@@ -7,7 +7,7 @@ use crate::{
         headers::{
             HeaderAction, HeaderDisposition, RequestHeaderSanitizer, classify_request_header,
         },
-        request::{ParsedRequest, RequestFlowContext, parse_uri_request},
+        request::{ParsedRequest, parse_uri_request},
     },
 };
 
@@ -33,14 +33,12 @@ impl SanitizedRequest {
 pub(super) fn sanitize_request<B>(
     request: http::Request<B>,
     max_header_bytes: usize,
-    flow_context: &RequestFlowContext,
 ) -> Result<(SanitizedRequest, B)> {
     let sanitized = sanitize_request_parts(
         request.method(),
         request.uri(),
         request.headers(),
         max_header_bytes,
-        flow_context,
     )?;
     let body = request.into_body();
 
@@ -52,7 +50,6 @@ fn sanitize_request_parts(
     uri: &Uri,
     headers: &HeaderMap,
     max_header_bytes: usize,
-    flow_context: &RequestFlowContext,
 ) -> Result<SanitizedRequest> {
     ensure!(
         max_header_bytes > 0,
@@ -61,8 +58,7 @@ fn sanitize_request_parts(
 
     reject_expect_header(headers)?;
 
-    let mut parsed = parse_uri_request(method.clone(), uri, Scheme::Https)?;
-    parsed.set_flow_context(flow_context.clone());
+    let parsed = parse_uri_request(method.clone(), uri, Scheme::Https)?;
 
     let mut forward_headers = Vec::new();
     let mut sanitizer = RequestHeaderSanitizer::new(max_header_bytes);
@@ -127,14 +123,7 @@ pub fn sanitize_request_for_fuzz(
     headers: &HeaderMap,
     max_header_bytes: usize,
 ) -> Result<()> {
-    let flow_context = RequestFlowContext {
-        session_id: "fuzz".into(),
-        outer_method: "CONNECT".into(),
-        effective_mode: crate::proxy::request::EffectiveMode::Bump,
-        authorization_token: None,
-        client_session: None,
-    };
-    let _ = sanitize_request_parts(method, uri, headers, max_header_bytes, &flow_context)?;
+    let _ = sanitize_request_parts(method, uri, headers, max_header_bytes)?;
     Ok(())
 }
 
@@ -159,10 +148,7 @@ pub(super) fn build_upstream_uri(request: &ParsedRequest) -> Result<Uri> {
 #[cfg(test)]
 mod tests {
     use super::{reject_expect_header, sanitize_request_parts};
-    use crate::{
-        config::Scheme,
-        proxy::request::{EffectiveMode, RequestFlowContext, parse_uri_request},
-    };
+    use crate::{config::Scheme, proxy::request::parse_uri_request};
     use anyhow::Result;
     use http::{HeaderMap, HeaderValue, Method, Uri};
 
@@ -188,13 +174,6 @@ mod tests {
 
     #[test]
     fn sanitize_request_rejects_invalid_numeric_authorities() -> Result<()> {
-        let flow_context = RequestFlowContext {
-            session_id: "test-session".into(),
-            outer_method: "CONNECT".into(),
-            effective_mode: EffectiveMode::Bump,
-            authorization_token: None,
-            client_session: None,
-        };
         for host in [
             "[v1.allowed.invalid]",
             "[allowed.invalid]",
@@ -205,10 +184,7 @@ mod tests {
             "0x7f000001",
         ] {
             let uri: Uri = format!("https://{host}/").parse()?;
-            assert!(
-                sanitize_request_parts(&Method::GET, &uri, &HeaderMap::new(), 1024, &flow_context)
-                    .is_err()
-            );
+            assert!(sanitize_request_parts(&Method::GET, &uri, &HeaderMap::new(), 1024).is_err());
         }
         Ok(())
     }
@@ -222,15 +198,8 @@ mod tests {
             http::header::USER_AGENT,
             HeaderValue::from_static("exfilguard-test"),
         );
-        let flow_context = RequestFlowContext {
-            session_id: "test-session".into(),
-            outer_method: "CONNECT".into(),
-            effective_mode: EffectiveMode::Bump,
-            authorization_token: None,
-            client_session: None,
-        };
 
-        let sanitized = sanitize_request_parts(&Method::PUT, &uri, &headers, 1024, &flow_context)?;
+        let sanitized = sanitize_request_parts(&Method::PUT, &uri, &headers, 1024)?;
 
         assert_eq!(sanitized.content_length, Some(11));
         assert_eq!(sanitized.forward_headers.len(), 1);
@@ -250,14 +219,7 @@ mod tests {
         ] {
             headers.insert(name, HeaderValue::from_static("keep_me"));
         }
-        let flow_context = RequestFlowContext {
-            session_id: "test-session".into(),
-            outer_method: "CONNECT".into(),
-            effective_mode: EffectiveMode::Bump,
-            authorization_token: None,
-            client_session: None,
-        };
-        let sanitized = sanitize_request_parts(&Method::GET, &uri, &headers, 1024, &flow_context)?;
+        let sanitized = sanitize_request_parts(&Method::GET, &uri, &headers, 1024)?;
         let forwarded = sanitized.forward_header_map();
         assert_eq!(forwarded.len(), 1);
         assert_eq!(forwarded["x_custom_header"], "keep_me");

@@ -26,8 +26,7 @@ pub(super) struct RequestContext<'a> {
     pub start: Instant,
     pub fallback_scheme: Scheme,
     pub snapshot: crate::policy::matcher::PolicySnapshot,
-    pub authorization_token: Option<std::sync::Arc<crate::authorization::AuthorizationToken>>,
-    pub client_name: Option<std::sync::Arc<str>>,
+    pub client_session: &'a crate::authentication::ConnectionSession,
 }
 
 impl RequestContext<'_> {
@@ -334,8 +333,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             start: Instant::now(),
             fallback_scheme: Scheme::Http,
             snapshot: app.policies.snapshot(),
-            authorization_token: None,
-            client_name: None,
+            client_session: &crate::authentication::ConnectionSession::new(None),
         };
 
         let result =
@@ -377,8 +375,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             start: Instant::now(),
             fallback_scheme: Scheme::Http,
             snapshot: app.policies.snapshot(),
-            authorization_token: None,
-            client_name: None,
+            client_session: &crate::authentication::ConnectionSession::new(None),
         };
 
         let result =
@@ -419,8 +416,7 @@ url_pattern = "https://*.example.test:{port}/safe"
             start: Instant::now(),
             fallback_scheme: Scheme::Http,
             snapshot: app.policies.snapshot(),
-            authorization_token: None,
-            client_name: None,
+            client_session: &crate::authentication::ConnectionSession::new(None),
         };
 
         let result =

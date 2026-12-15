@@ -6,7 +6,7 @@ mod server;
 mod upstream;
 pub(crate) mod window;
 
-pub use server::serve_bumped_http2;
+pub(crate) use server::serve_bumped_http2;
 pub use upstream::PrimedHttp2Upstream;
 
 #[cfg(test)]

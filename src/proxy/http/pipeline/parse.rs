@@ -43,8 +43,7 @@ where
         start,
         fallback_scheme,
         snapshot,
-        authorization_token,
-        client_name,
+        client_session,
     } = ctx;
     let response_body_timeout = app.settings.response_body_idle_timeout();
     let request_deadline = crate::proxy::forward_limits::RequestDeadline::new(
@@ -172,13 +171,12 @@ where
             return Ok(ClientDisposition::Close);
         }
     };
-    if let Some(flow_context) = flow_context {
-        parsed.set_flow_context(flow_context.clone());
-    }
+    parsed.flow = flow_context.cloned();
     if transport.offer().is_some() {
         parsed.scheme = crate::config::Scheme::Wss;
     }
-    parsed.client_name = client_name;
+    parsed.client_name = client_session.client_name();
+    let authorization_token = client_session.authorization_token();
     let log_tracker = AllowLogTracker::new(total_request_bytes, start);
     let mut handler = Http1RequestHandler {
         transport: &transport,

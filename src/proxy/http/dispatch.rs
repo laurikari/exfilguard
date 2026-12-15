@@ -11,20 +11,17 @@ use crate::logging::AccessLogBuilder;
 use crate::proxy::relay::{RelayIdleTimeout, relay_counted};
 
 use crate::proxy::AppContext;
-use crate::proxy::connect::{ConnectRequest, ResolvedTarget};
-use crate::proxy::request::{RequestFlowContext, request_target_for_log, scheme_name};
+use crate::proxy::connect::{ConnectRequest, InspectedConnection};
+use crate::proxy::request::{request_target_for_log, scheme_name};
 
 use super::codec::{Http1RequestHead, read_http1_request_head};
 use super::pipeline::{RequestContext, handle_non_connect, respond_with_access_log};
 use super::upstream::UpstreamPool;
 use super::{ClientDisposition, RequestTransport, WebSocketSession};
 
-pub(super) struct HttpLoopOptions {
-    pub allow_connect: bool,
-    pub fallback_scheme: Scheme,
-    pub connect_binding: Option<ResolvedTarget>,
-    pub flow_context: Option<RequestFlowContext>,
-    pub client_session: std::sync::Arc<crate::authentication::ConnectionSession>,
+pub(super) enum HttpConnection {
+    Proxy(std::sync::Arc<crate::authentication::ConnectionSession>),
+    Inspected(InspectedConnection),
 }
 
 pub(super) enum LoopOutcome<S> {
@@ -36,25 +33,26 @@ pub(super) async fn serve_http_loop<S>(
     stream: S,
     peer: SocketAddr,
     app: &AppContext,
-    options: HttpLoopOptions,
+    connection: HttpConnection,
 ) -> Result<LoopOutcome<S>>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let HttpLoopOptions {
-        allow_connect,
-        fallback_scheme,
-        connect_binding,
-        flow_context,
-        client_session,
-    } = options;
+    let (client_session, binding, flow_context, fallback_scheme) = match &connection {
+        HttpConnection::Proxy(session) => (session, None, None, Scheme::Http),
+        HttpConnection::Inspected(inspected) => (
+            &inspected.client_session,
+            Some(&inspected.binding),
+            Some(&inspected.flow),
+            Scheme::Https,
+        ),
+    };
     let keepalive_timeout = app.settings.client_keepalive_idle_timeout();
     let header_timeout = app.settings.request_header_timeout();
     let response_timeout = app.settings.response_body_idle_timeout();
     let max_request_header_size = app.settings.max_request_header_size;
     let mut reader = BufReader::new(stream);
     let mut upstream_pool = UpstreamPool::new(app.settings.upstream_pool_capacity_nonzero());
-    let binding = connect_binding.as_ref();
 
     loop {
         let header_start = Instant::now();
@@ -178,7 +176,7 @@ where
                     .scheme(scheme_name(scheme))
                     .host(headers.host().unwrap_or(""))
                     .path(request_target_for_log(&target, app.settings.log_queries))
-                    .apply_flow_context(flow_context.as_ref(), method.as_str())
+                    .apply_flow_context(flow_context, method.as_str())
                     .decision("ERROR")
                     .error_reason("upgrade_unsupported");
                 if let Some(client) =
@@ -205,7 +203,9 @@ where
             RequestTransport::Http(binding)
         };
 
-        if allow_connect && method == Method::CONNECT {
+        if method == Method::CONNECT
+            && let HttpConnection::Proxy(client_session) = connection
+        {
             let request_bytes = request_line_bytes + header_bytes;
             upstream_pool
                 .shutdown_all(app.settings.response_body_idle_timeout())
@@ -236,8 +236,7 @@ where
             start,
             fallback_scheme,
             snapshot,
-            authorization_token: client_session.authorization_token(),
-            client_name: client_session.client_name(),
+            client_session,
         };
 
         match handle_non_connect(
@@ -246,7 +245,7 @@ where
             app,
             &mut upstream_pool,
             ctx,
-            flow_context.as_ref(),
+            flow_context,
         )
         .await?
         {

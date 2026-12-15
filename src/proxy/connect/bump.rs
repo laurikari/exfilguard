@@ -15,11 +15,13 @@ use crate::proxy::{
     AppContext,
     http::handle_decrypted_https,
     http2::{self, PrimedHttp2Upstream},
-    request::RequestFlowContext,
     upstream,
 };
 
-use super::{resolve::ResolvedTarget, splice::send_connect_established, target::ConnectTarget};
+use super::{
+    InspectedConnection, resolve::ResolvedTarget, splice::send_connect_established,
+    target::ConnectTarget,
+};
 
 pub struct BumpStats {
     pub handshake_bytes: u64,
@@ -28,15 +30,14 @@ pub struct BumpStats {
 pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: S,
     target: &ConnectTarget,
-    resolved: ResolvedTarget,
+    inspected: InspectedConnection,
     app: &AppContext,
     peer: SocketAddr,
-    flow_context: RequestFlowContext,
 ) -> Result<BumpStats> {
     let tunnel_idle_timeout = app.settings.connect_tunnel_idle_timeout();
     let handshake_bytes = send_connect_established(&mut stream, tunnel_idle_timeout).await?;
 
-    let probe = match probe_upstream_http2(&resolved, app).await {
+    let probe = match probe_upstream_http2(&inspected.binding, app).await {
         Ok(outcome) => outcome,
         Err(err) => {
             warn!(
@@ -83,27 +84,13 @@ pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .map(|proto| proto.to_vec());
     let _bump_guard = crate::metrics::track_tls_bump_session();
 
+    let session_id = inspected.flow.session_id.clone();
     let serve = async {
         if supports_h2 && negotiated.as_deref() == Some(b"h2") {
-            http2::serve_bumped_http2(
-                tls_stream,
-                peer,
-                app.clone(),
-                resolved.clone(),
-                primed,
-                flow_context.clone(),
-            )
-            .await
+            http2::serve_bumped_http2(tls_stream, peer, app.clone(), inspected, primed).await
         } else {
             drop(primed);
-            handle_decrypted_https(
-                tls_stream,
-                peer,
-                app.clone(),
-                Some(resolved),
-                Some(flow_context.clone()),
-            )
-            .await
+            handle_decrypted_https(tls_stream, peer, app.clone(), inspected).await
         }
     };
 
@@ -111,7 +98,7 @@ pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         match timeout(limit, serve).await {
             Ok(result) => result?,
             Err(_) => tracing::info!(
-                %peer, session_id = %flow_context.session_id, close_reason = "max_lifetime",
+                %peer, %session_id, close_reason = "max_lifetime",
                 "inspected connection reached its maximum lifetime"
             ),
         }
