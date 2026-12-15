@@ -98,7 +98,6 @@ impl ConnectSession {
     pub async fn process_tunnel_allow<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         stream: S,
-        prefetched: Vec<u8>,
         allow: AllowDecision,
         log: RequestLogContext<'_>,
         app: &AppContext,
@@ -123,14 +122,13 @@ impl ConnectSession {
                 }
             };
 
-        self.handle_splice_path(stream, prefetched, allow, log, resolved, app)
+        self.handle_splice_path(stream, allow, log, resolved, app)
             .await
     }
 
     pub async fn process_tls_bump_preflight<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         stream: S,
-        prefetched: Vec<u8>,
         client: Arc<str>,
         log: RequestLogContext<'_>,
         app: &AppContext,
@@ -154,7 +152,7 @@ impl ConnectSession {
                 }
             };
 
-        self.handle_bump_preflight_path(stream, prefetched, client, log, resolved, app)
+        self.handle_bump_preflight_path(stream, client, log, resolved, app)
             .await
     }
 
@@ -218,13 +216,12 @@ impl ConnectSession {
     async fn run_splice<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         stream: &mut S,
-        prefetched: &[u8],
         resolved: &ResolvedTarget,
         allow: &AllowDecision,
         log: &RequestLogContext<'_>,
         app: &AppContext,
     ) -> Result<()> {
-        let stats = handle_splice(stream, prefetched, &self.parsed, resolved, app).await?;
+        let stats = handle_splice(stream, &self.parsed, resolved, app).await?;
         self.bytes_in = self.bytes_in.saturating_add(stats.client_stream_bytes);
         self.access_log_builder()
             .request_id(log.request_id())
@@ -248,7 +245,6 @@ impl ConnectSession {
     async fn run_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         stream: S,
-        prefetched: Vec<u8>,
         resolved: ResolvedTarget,
         client: &str,
         app: &AppContext,
@@ -256,7 +252,6 @@ impl ConnectSession {
     ) -> Result<()> {
         let bump_stats = handle_bump(
             stream,
-            prefetched,
             &self.parsed,
             resolved,
             app,
@@ -280,14 +275,13 @@ impl ConnectSession {
     async fn handle_splice_path<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         mut stream: S,
-        prefetched: Vec<u8>,
         allow: AllowDecision,
         log: RequestLogContext<'_>,
         resolved: ResolvedTarget,
         app: &AppContext,
     ) -> Result<()> {
         let Err(err) = self
-            .run_splice(&mut stream, &prefetched, &resolved, &allow, &log, app)
+            .run_splice(&mut stream, &resolved, &allow, &log, app)
             .await
         else {
             return Ok(());
@@ -339,14 +333,13 @@ impl ConnectSession {
     async fn handle_bump_preflight_path<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         &mut self,
         stream: S,
-        prefetched: Vec<u8>,
         client: Arc<str>,
         log: RequestLogContext<'_>,
         resolved: ResolvedTarget,
         app: &AppContext,
     ) -> Result<()> {
         let bump_result = self
-            .run_bump(stream, prefetched, resolved, client.as_ref(), app, &log)
+            .run_bump(stream, resolved, client.as_ref(), app, &log)
             .await;
         match bump_result {
             Ok(()) => Ok(()),

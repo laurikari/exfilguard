@@ -53,7 +53,6 @@ impl ConnectTunnelCommittedError {
 
 pub async fn handle_splice<S: AsyncRead + AsyncWrite + Unpin + Send>(
     client_stream: &mut S,
-    prefetched: &[u8],
     target: &ConnectTarget,
     resolved: &ResolvedTarget,
     app: &AppContext,
@@ -71,24 +70,6 @@ pub async fn handle_splice<S: AsyncRead + AsyncWrite + Unpin + Send>(
             ConnectTunnelCommittedError::new(0, upstream_addr, "tunnel_establish_failed", source)
         })?;
     let _tunnel_guard = crate::metrics::track_connect_tunnel();
-
-    if !prefetched.is_empty() {
-        write_all_with_timeout(
-            &mut upstream_stream,
-            prefetched,
-            tunnel_idle_timeout,
-            "forwarding prefetched CONNECT payload upstream",
-        )
-        .await
-        .map_err(|source| {
-            ConnectTunnelCommittedError::new(
-                handshake_bytes,
-                upstream_addr,
-                "tunnel_relay_failed",
-                source,
-            )
-        })?;
-    }
 
     let mut counts = (0, 0);
     let relay = relay_counted(
@@ -115,8 +96,7 @@ pub async fn handle_splice<S: AsyncRead + AsyncWrite + Unpin + Send>(
             };
             ConnectTunnelCommittedError::new(handshake_bytes, upstream_addr, error_reason, source)
         })?;
-    let (relayed_client_bytes, upstream_stream_bytes) = counts;
-    let client_stream_bytes = (prefetched.len() as u64).saturating_add(relayed_client_bytes);
+    let (client_stream_bytes, upstream_stream_bytes) = counts;
 
     timeout_with_context(
         tunnel_idle_timeout,

@@ -11,7 +11,6 @@ use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::warn;
 
-use crate::io_util::PrefixedIo;
 use crate::proxy::{
     AppContext,
     http::handle_decrypted_https,
@@ -27,15 +26,13 @@ pub struct BumpStats {
 }
 
 pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    stream: S,
-    prefetched: Vec<u8>,
+    mut stream: S,
     target: &ConnectTarget,
     resolved: ResolvedTarget,
     app: &AppContext,
     peer: SocketAddr,
     flow_context: RequestFlowContext,
 ) -> Result<BumpStats> {
-    let mut stream = PrefixedIo::new(stream, prefetched);
     let tunnel_idle_timeout = app.settings.connect_tunnel_idle_timeout();
     let handshake_bytes = send_connect_established(&mut stream, tunnel_idle_timeout).await?;
 

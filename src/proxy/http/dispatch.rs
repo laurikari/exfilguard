@@ -29,7 +29,7 @@ pub(super) struct HttpLoopOptions {
 
 pub(super) enum LoopOutcome<S> {
     Completed,
-    Connect(ConnectRequest<S>),
+    Connect(ConnectRequest<PrefixedIo<S>>),
 }
 
 pub(super) async fn serve_http_loop<S>(
@@ -207,15 +207,14 @@ where
 
         if allow_connect && method == Method::CONNECT {
             let request_bytes = request_line_bytes + header_bytes;
-            let prefetched = reader.buffer().to_vec();
-            let stream = reader.into_inner();
             upstream_pool
                 .shutdown_all(app.settings.response_body_idle_timeout())
                 .await;
+            // Preserve pipelined bytes without retaining the HTTP reader's buffer for the tunnel.
+            let prefix = reader.buffer().to_vec();
             return Ok(LoopOutcome::Connect(ConnectRequest {
-                stream,
+                stream: PrefixedIo::new(reader.into_inner(), prefix),
                 peer,
-                prefetched,
                 target,
                 request_bytes,
                 start: header_start,

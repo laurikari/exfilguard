@@ -24,7 +24,6 @@ use super::{session::ConnectSession, target::parse_connect_target};
 pub(crate) struct ConnectRequest<S> {
     pub stream: S,
     pub peer: SocketAddr,
-    pub prefetched: Vec<u8>,
     pub target: String,
     pub request_bytes: usize,
     pub start: Instant,
@@ -38,7 +37,6 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
 ) -> Result<()> {
     let ConnectRequest {
         mut stream,
-        prefetched,
         peer,
         target,
         snapshot,
@@ -111,12 +109,12 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     match action {
         ConnectAction::Tunnel(outcome) => {
             session
-                .process_tunnel_allow(stream, prefetched, outcome.decision, outcome.log, app)
+                .process_tunnel_allow(stream, outcome.decision, outcome.log, app)
                 .await
         }
         ConnectAction::Inspect(outcome) => {
             session
-                .process_tls_bump_preflight(stream, prefetched, outcome.client, outcome.log, app)
+                .process_tls_bump_preflight(stream, outcome.client, outcome.log, app)
                 .await
         }
         ConnectAction::Responded => Ok(()),
