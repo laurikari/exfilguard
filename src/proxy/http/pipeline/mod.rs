@@ -3,7 +3,6 @@ mod forward;
 mod handler;
 mod parse;
 mod respond;
-mod websocket;
 
 use std::time::Instant;
 
@@ -16,9 +15,19 @@ use super::codec::Http1HeaderAccumulator;
 pub(super) use parse::handle_non_connect;
 pub use respond::{respond_with_access_log, shutdown_stream};
 
-pub enum ClientDisposition {
-    Continue,
-    Close,
+pub(super) type ClientDisposition = super::forward::Disposition<WebSocketSession>;
+
+pub(super) struct WebSocketSession {
+    pub upstream: Box<super::forward::UpgradedConnection>,
+    pub request_id: String,
+    pub expires_at: Option<tokio::time::Instant>,
+}
+
+pub(super) async fn wait_for_expiry(expires_at: Option<tokio::time::Instant>) {
+    match expires_at {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(super) enum RequestTransport<'a> {
@@ -30,6 +39,13 @@ pub(super) enum RequestTransport<'a> {
 }
 
 impl RequestTransport<'_> {
+    fn offer(&self) -> Option<&super::codec::WebSocketOffer> {
+        match self {
+            Self::Http(_) => None,
+            Self::WebSocket { offer, .. } => Some(offer),
+        }
+    }
+
     fn binding(&self) -> Option<&crate::proxy::connect::ResolvedTarget> {
         match self {
             Self::Http(binding) => *binding,

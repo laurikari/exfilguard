@@ -60,10 +60,6 @@ impl PolicySnapshot {
         Self { compiled, matcher }
     }
 
-    pub(crate) fn same_generation(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.compiled, &other.compiled)
-    }
-
     pub fn client_count(&self) -> usize {
         self.compiled.clients.len()
     }
@@ -305,11 +301,7 @@ fn deny_covers_allow(deny: &CompiledRule, allow: &CompiledRule) -> bool {
     if deny.url.as_ref().is_some_and(|url| url.scheme != scheme) {
         return false;
     }
-    let methods_covered = match scheme {
-        Scheme::Wss => deny.methods.allows(&Method::GET),
-        _ => deny.methods.covers(&allow.methods),
-    };
-    if !methods_covered {
+    if !deny.methods.covers(&allow.methods) {
         return false;
     }
 
@@ -323,8 +315,7 @@ fn deny_covers_allow(deny: &CompiledRule, allow: &CompiledRule) -> bool {
         // Only OPTIONS can use '*', which an unconstrained path accepts but
         // '/**' does not. All other valid request paths start with '/'.
         (Some(deny), None) => {
-            deny.original().as_ref() == "/**"
-                && (scheme == Scheme::Wss || !allow.methods.allows(&Method::OPTIONS))
+            deny.original().as_ref() == "/**" && !allow.methods.allows(&Method::OPTIONS)
         }
     };
 

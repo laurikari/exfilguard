@@ -1,18 +1,20 @@
 use std::net::SocketAddr;
 use std::time::Instant;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use http::{Method, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
 use crate::io_util::{PayloadCopy, write_all_with_timeout};
 use crate::proxy::forward_error::{InformationalResponseStarted, RequestTimeout};
-use crate::proxy::forward_limits::{HeaderBudget, ResponseProgress};
+use crate::proxy::forward_limits::HeaderBudget;
 use crate::util::timeout_with_context;
 
 use super::super::body::{relay_chunked_body, relay_unframed_body};
-use super::super::codec::{Http1ResponseHead, read_http1_response_head_with_budget};
+use super::super::codec::{
+    Http1ResponseHead, WebSocketOffer, read_http1_response_head_with_budget,
+};
 use super::ForwardTimeouts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,40 +31,13 @@ pub(crate) struct ResponseRelayStats {
     pub had_trailers: bool,
 }
 
-pub(super) enum ResponseMode<'a> {
-    Http,
-    WebSocket(&'a ResponseProgress),
-}
-
 pub(super) async fn read_final_response_head<S, C>(
     upstream_reader: &mut BufReader<S>,
     client: &mut C,
     timeouts: &ForwardTimeouts,
     upstream_peer: SocketAddr,
     max_header_bytes: usize,
-) -> Result<(Http1ResponseHead, u64)>
-where
-    S: AsyncRead + Unpin,
-    C: AsyncWrite + Unpin,
-{
-    read_response_head(
-        upstream_reader,
-        client,
-        timeouts,
-        upstream_peer,
-        max_header_bytes,
-        ResponseMode::Http,
-    )
-    .await
-}
-
-pub(super) async fn read_response_head<S, C>(
-    upstream_reader: &mut BufReader<S>,
-    client: &mut C,
-    timeouts: &ForwardTimeouts,
-    upstream_peer: SocketAddr,
-    max_header_bytes: usize,
-    mode: ResponseMode<'_>,
+    offer: Option<&WebSocketOffer>,
 ) -> Result<(Http1ResponseHead, u64)>
 where
     S: AsyncRead + Unpin,
@@ -91,22 +66,19 @@ where
             .await?;
 
             if head.status == StatusCode::SWITCHING_PROTOCOLS {
-                if matches!(mode, ResponseMode::WebSocket(_)) {
-                    return Ok(head);
-                }
-                bail!("upstream attempted protocol upgrade (101 Switching Protocols)");
+                offer
+                    .context("upstream attempted protocol upgrade (101 Switching Protocols)")?
+                    .validate_response(&head)?;
+                return Ok(head);
             }
 
-            if head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS {
+            if head.status.is_informational() {
                 if head.transfer_encoding_present || head.content_length.is_some() {
                     bail!("informational response must not include body framing");
                 }
                 let encoded = head.encode(ResponseBodyPlan::Empty, None);
                 // A failed write may have sent a prefix, which also forbids retry.
                 informational_started = true;
-                if let ResponseMode::WebSocket(progress) = mode {
-                    progress.mark_started(head.status, informational_bytes);
-                }
                 write_all_with_timeout(
                     client,
                     &encoded,
@@ -120,9 +92,6 @@ where
                     "flushing informational response to client",
                 )
                 .await?;
-                if let ResponseMode::WebSocket(progress) = mode {
-                    progress.add_bytes(encoded.len() as u64);
-                }
                 informational_bytes = informational_bytes.saturating_add(encoded.len() as u64);
                 continue;
             }
@@ -189,10 +158,6 @@ pub(crate) fn determine_response_body_plan(
 ) -> ResponseBodyPlan {
     if method == Method::HEAD {
         return ResponseBodyPlan::Empty;
-    }
-
-    if status == StatusCode::SWITCHING_PROTOCOLS {
-        return ResponseBodyPlan::UntilClose;
     }
 
     if status.is_informational()
@@ -385,7 +350,7 @@ mod tests {
         let head = head_with_status(StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(
             determine_response_body_plan(&Method::GET, head.status, &head),
-            ResponseBodyPlan::UntilClose
+            ResponseBodyPlan::Empty
         );
     }
 
@@ -494,6 +459,7 @@ mod tests {
             &timeouts,
             peer,
             256,
+            None,
         )
         .await?;
         assert_eq!(head.status, StatusCode::OK);
@@ -523,6 +489,7 @@ mod tests {
                 &timeouts,
                 "127.0.0.1:8080".parse()?,
                 256,
+                None,
             ),
             async move {
                 assert_eq!(reader.read_u8().await?, b'H');
@@ -562,6 +529,7 @@ mod tests {
                 &timeouts,
                 peer,
                 256,
+                None,
             )
             .await
         });
@@ -603,6 +571,7 @@ mod tests {
                 &timeouts,
                 peer,
                 256,
+                None,
             )
             .await
         });
@@ -655,6 +624,7 @@ mod tests {
             &test_timeouts(Duration::from_secs(1)),
             peer,
             100,
+            None,
         )
         .await;
         let err = match result {
@@ -687,6 +657,7 @@ mod tests {
             &test_timeouts(Duration::from_secs(1)),
             peer,
             256,
+            None,
         )
         .await?;
         assert_eq!(head.status, StatusCode::OK);
@@ -731,6 +702,7 @@ mod tests {
             &timeouts,
             peer,
             256,
+            None,
         )
         .await;
         match result {
@@ -766,6 +738,7 @@ mod tests {
             &timeouts,
             peer,
             256,
+            None,
         )
         .await;
         match result {
@@ -811,6 +784,7 @@ mod tests {
                 &test_timeouts(Duration::from_secs(1)),
                 peer,
                 256,
+                None,
             )
             .await;
             assert!(
@@ -837,6 +811,7 @@ mod tests {
                 &test_timeouts(Duration::from_secs(1)),
                 "127.0.0.1:8080".parse()?,
                 512,
+                None,
             )
             .await?;
             assert_eq!(head.status, StatusCode::NO_CONTENT);
@@ -885,6 +860,7 @@ mod tests {
                 &test_timeouts(Duration::from_secs(1)),
                 "127.0.0.1:8080".parse()?,
                 256,
+                None,
             )
             .await?;
             assert_eq!(head.status.as_u16(), status);
@@ -917,6 +893,7 @@ mod tests {
                 &test_timeouts(Duration::from_secs(1)),
                 peer,
                 256,
+                None,
             )
             .await?;
             assert_eq!(head.status, StatusCode::RESET_CONTENT);

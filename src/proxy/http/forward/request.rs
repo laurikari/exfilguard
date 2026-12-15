@@ -8,26 +8,33 @@ use crate::proxy::request::ParsedRequest;
 use crate::util::timeout_with_context;
 
 use super::super::body::BodyPlan;
-use super::super::codec::{Http1HeaderAccumulator, Http1HeaderLine};
+use super::super::codec::{Http1HeaderAccumulator, Http1HeaderLine, WebSocketOffer};
+
+pub(super) fn upstream_headers<'a>(
+    headers: &'a Http1HeaderAccumulator,
+    offer: Option<&WebSocketOffer>,
+) -> impl Iterator<Item = &'a Http1HeaderLine> {
+    // Reconstruct hop-by-hop negotiation only for a validated offer.
+    static UPGRADE: std::sync::LazyLock<[Http1HeaderLine; 2]> = std::sync::LazyLock::new(|| {
+        [
+            Http1HeaderLine::new("Connection", "Upgrade").unwrap(),
+            Http1HeaderLine::new("Upgrade", "websocket").unwrap(),
+        ]
+    });
+    let websocket = offer.is_some();
+    let negotiation = if websocket { UPGRADE.as_slice() } else { &[] };
+    headers
+        .forward_headers()
+        .filter(|h| h.lower_name() != "expect")
+        .filter(move |h| !websocket || h.lower_name() != "sec-websocket-extensions")
+        .chain(negotiation)
+}
 
 pub(crate) fn build_upstream_request(
     request: &ParsedRequest,
     headers: &Http1HeaderAccumulator,
-    request_close: bool,
     body_plan: &BodyPlan,
-    expect_continue: bool,
-) -> Vec<u8> {
-    let fields = headers
-        .forward_headers()
-        .filter(|h| !expect_continue || h.lower_name() != "expect");
-    encode_request_head(request, fields, request_close, body_plan)
-}
-
-pub(super) fn encode_request_head<'a>(
-    request: &ParsedRequest,
-    fields: impl Iterator<Item = &'a Http1HeaderLine>,
-    request_close: bool,
-    body_plan: &BodyPlan,
+    offer: Option<&WebSocketOffer>,
 ) -> Vec<u8> {
     let mut buffer = Vec::with_capacity(256);
     buffer.extend_from_slice(request.method.as_str().as_bytes());
@@ -39,14 +46,14 @@ pub(super) fn encode_request_head<'a>(
     buffer.extend_from_slice(request.authority_host().as_bytes());
     buffer.extend_from_slice(b"\r\n");
 
-    for header in fields {
+    for header in upstream_headers(headers, offer) {
         buffer.extend_from_slice(header.name_text().as_bytes());
         buffer.extend_from_slice(b": ");
         buffer.extend_from_slice(header.value_bytes());
         buffer.extend_from_slice(b"\r\n");
     }
 
-    if request_close {
+    if headers.wants_connection_close() {
         buffer.extend_from_slice(b"Connection: close\r\n");
     }
 
@@ -75,7 +82,7 @@ pub(super) async fn send_continue_if_needed<S>(
 where
     S: AsyncWrite + Unpin,
 {
-    if !expect_continue || matches!(body_plan, BodyPlan::Empty) {
+    if !expect_continue || body_plan.is_definitely_empty() {
         return Ok(());
     }
 

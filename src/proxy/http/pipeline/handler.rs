@@ -16,12 +16,11 @@ use crate::proxy::{
     request_pipeline::RequestHandler,
 };
 
+use super::super::forward::Disposition;
 use super::cache::{CacheEvaluation, evaluate_cache};
-use super::forward::{
-    build_allow_log_stats, forward_request, handle_forward_success, respond_forward_error,
-};
+use super::forward::{build_allow_log_stats, forward_request, respond_forward_error};
 use super::respond::shutdown_stream;
-use super::{ClientDisposition, RequestTransport};
+use super::{ClientDisposition, RequestTransport, WebSocketSession, wait_for_expiry};
 
 use super::super::body::BodyPlan;
 use super::super::codec::Http1HeaderAccumulator;
@@ -47,12 +46,9 @@ where
     pub(super) body_plan: BodyPlan,
     pub(super) log_tracker: AllowLogTracker,
     pub(super) peer: SocketAddr,
-    pub(super) request_body_timeout: Duration,
-    pub(super) response_header_timeout: Duration,
     pub(super) response_body_timeout: Duration,
     pub(super) request_deadline: RequestDeadline,
     pub(super) response_progress: ResponseProgress,
-    pub(super) snapshot: &'a crate::policy::matcher::PolicySnapshot,
     pub(super) parsed: &'a ParsedRequest,
     pub(super) expect_continue: bool,
 }
@@ -69,29 +65,37 @@ where
 
         let deadline = self.request_deadline;
         let progress = self.response_progress.clone();
-        let allowed_result = if let RequestTransport::WebSocket { binding, offer } = self.transport
-        {
-            super::websocket::serve(self, binding, offer, &decision, &log)
-                .await
-                .map(AllowedRequestResult::Finished)
-        } else {
-            deadline
-                .run(&progress, async {
-                    let cache_lookup = match evaluate_cache(self, &decision, &log).await? {
-                        CacheEvaluation::Hit(disposition) => {
-                            return Ok(AllowedRequestResult::Finished(disposition));
-                        }
-                        CacheEvaluation::Miss => Some("miss"),
-                        CacheEvaluation::Bypass => Some("bypass"),
-                    };
+        let expires_at = self
+            .transport
+            .offer()
+            .and(decision.authorization.as_ref())
+            .map(|auth| auth.policy.expiry_deadline());
+        let forward = deadline.run(&progress, async {
+            let cache_lookup = match evaluate_cache(self, &decision, &log).await? {
+                CacheEvaluation::Hit(disposition) => {
+                    return Ok(AllowedRequestResult::Finished(disposition));
+                }
+                CacheEvaluation::Miss => Some("miss"),
+                CacheEvaluation::Bypass => Some("bypass"),
+            };
 
-                    let result = forward_request(self, &decision).await?;
-                    Ok(AllowedRequestResult::Forwarded {
-                        result,
-                        cache_lookup,
-                    })
-                })
-                .await
+            let result = forward_request(self, &decision).await?;
+            Ok(AllowedRequestResult::Forwarded {
+                result,
+                cache_lookup,
+            })
+        });
+        let allowed_result = tokio::select! {
+            biased;
+            _ = wait_for_expiry(expires_at) => {
+                log.access_log_builder()
+                    .client(decision.client.as_ref())
+                    .policy(decision.policy.as_ref())
+                    .rule(decision.rule.as_ref())
+                    .decision("DENY").error_reason("authorization_expired").log();
+                return Ok(ClientDisposition::Close);
+            }
+            result = forward => result,
         };
 
         let (success, cache_lookup) = match allowed_result {
@@ -141,13 +145,24 @@ where
 
         let stats = build_allow_log_stats(self, &success);
         log_allow_success(
-            log,
+            &log,
             &decision,
             stats,
             cache_lookup,
             Some(success.stats.cache_store.as_str()),
         );
-        handle_forward_success(self, success).await
+        match success.disposition {
+            Disposition::Continue => Ok(ClientDisposition::Continue),
+            Disposition::Close => {
+                shutdown_stream(self.reader.get_mut(), self.response_body_timeout).await?;
+                Ok(ClientDisposition::Close)
+            }
+            Disposition::Upgrade(upstream) => Ok(ClientDisposition::Upgrade(WebSocketSession {
+                upstream,
+                request_id: log.request_id().to_owned(),
+                expires_at,
+            })),
+        }
     }
 
     async fn on_deny(&mut self, outcome: policy_eval::DenyOutcome<'_>) -> Result<Self::Output> {

@@ -6,7 +6,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tracing::warn;
 
 use crate::config::Scheme;
+use crate::io_util::PrefixedIo;
 use crate::logging::AccessLogBuilder;
+use crate::proxy::relay::{RelayIdleTimeout, relay_counted};
 
 use crate::proxy::AppContext;
 use crate::proxy::connect::ResolvedTarget;
@@ -14,8 +16,8 @@ use crate::proxy::request::{RequestFlowContext, request_target_for_log, scheme_n
 
 use super::codec::{Http1RequestHead, read_http1_request_head};
 use super::pipeline::{
-    ClientDisposition, RequestContext, RequestTransport, handle_non_connect,
-    respond_with_access_log,
+    ClientDisposition, RequestContext, RequestTransport, WebSocketSession, handle_non_connect,
+    respond_with_access_log, wait_for_expiry,
 };
 use super::upstream::UpstreamPool;
 
@@ -266,6 +268,14 @@ where
         {
             ClientDisposition::Continue => continue,
             ClientDisposition::Close => break,
+            ClientDisposition::Upgrade(session) => {
+                // The connection will never serve another HTTP request.
+                drop(upstream_pool);
+                // Keep both relay buffers out of the ordinary HTTP loop future.
+                Box::pin(relay_websocket(&mut reader, session, app)).await;
+                let _ = tokio::time::timeout(response_timeout, reader.get_mut().shutdown()).await;
+                return Ok(LoopOutcome::Completed);
+            }
         }
     }
 
@@ -278,4 +288,35 @@ where
     )
     .await;
     Ok(LoopOutcome::Completed)
+}
+
+async fn relay_websocket<S: AsyncRead + AsyncWrite + Unpin>(
+    client: &mut BufReader<S>,
+    session: WebSocketSession,
+    app: &AppContext,
+) {
+    let WebSocketSession {
+        upstream,
+        request_id,
+        expires_at,
+    } = session;
+    let super::forward::UpgradedConnection {
+        mut connection,
+        prefetched,
+    } = *upstream;
+    let mut origin = PrefixedIo::new(&mut connection.stream, prefetched);
+    let mut bytes = (0, 0);
+    let start = Instant::now();
+    let reason = tokio::select! {
+        biased;
+        _ = wait_for_expiry(expires_at) => "authorization_expired",
+        result = relay_counted(client, &mut origin, app.settings.connect_tunnel_idle_timeout(), &mut bytes) => match result {
+            Ok(()) => "eof",
+            Err(err) if err.is::<RelayIdleTimeout>() => "idle_timeout",
+            Err(_) => "relay_error",
+        }
+    };
+    tracing::info!(target: "access_log", request_id, transport = "websocket",
+        elapsed_ms = start.elapsed().as_millis() as u64, bytes_in = bytes.0,
+        bytes_out = bytes.1, close_reason = reason, "WebSocket session closed");
 }

@@ -16,7 +16,7 @@ use crate::proxy::{
 
 use super::handler::Http1RequestHandler;
 use super::respond::respond_with_access_log;
-use super::{ClientDisposition, RequestContext, RequestTransport};
+use super::{ClientDisposition, RequestContext};
 
 use super::super::body::BodyPlan;
 use super::super::upstream::UpstreamPool;
@@ -46,8 +46,6 @@ where
         authorization_token,
         client_name,
     } = ctx;
-    let request_body_timeout = app.settings.request_body_idle_timeout();
-    let response_header_timeout = app.settings.response_header_timeout();
     let response_body_timeout = app.settings.response_body_idle_timeout();
     let request_deadline = crate::proxy::forward_limits::RequestDeadline::new(
         start,
@@ -115,10 +113,7 @@ where
     let body_plan = if headers.is_chunked() {
         BodyPlan::Chunked
     } else {
-        match content_length {
-            Some(length) if length > 0 => BodyPlan::Fixed(length),
-            _ => BodyPlan::Empty,
-        }
+        content_length.map_or(BodyPlan::Empty, BodyPlan::Fixed)
     };
     let parsed_result =
         parse_http1_request(method.clone(), &target, headers.host(), fallback_scheme).and_then(
@@ -180,11 +175,10 @@ where
     if let Some(flow_context) = flow_context {
         parsed.set_flow_context(flow_context.clone());
     }
-    if matches!(transport, RequestTransport::WebSocket { .. }) {
+    if transport.offer().is_some() {
         parsed.scheme = crate::config::Scheme::Wss;
     }
     parsed.client_name = client_name;
-    let policy_authorization_token = authorization_token.clone();
     let log_tracker = AllowLogTracker::new(total_request_bytes, start);
     let mut handler = Http1RequestHandler {
         transport: &transport,
@@ -195,12 +189,9 @@ where
         body_plan,
         log_tracker,
         peer,
-        request_body_timeout,
-        response_header_timeout,
         response_body_timeout,
         request_deadline,
         response_progress: Default::default(),
-        snapshot: &snapshot,
         parsed: &parsed,
         expect_continue,
     };
@@ -210,7 +201,7 @@ where
         &snapshot,
         app.authorization
             .as_deref()
-            .map(|authorization| (authorization, policy_authorization_token.as_ref())),
+            .map(|authorization| (authorization, authorization_token.as_ref())),
         request_deadline.instant(),
         app.settings.log_queries,
         PolicyLogConfig::http1(),

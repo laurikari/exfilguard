@@ -9,9 +9,9 @@ use crate::proxy::{
 
 use super::ClientDisposition;
 use super::handler::Http1RequestHandler;
-use super::respond::{respond_with_access_log, shutdown_stream};
+use super::respond::respond_with_access_log;
 
-use super::super::forward::{ForwardResult, ForwardTimeouts, forward_to_upstream};
+use super::super::forward::{ForwardRequest, ForwardResult, ForwardTimeouts, forward_to_upstream};
 
 pub(super) async fn forward_request<S>(
     handler: &mut Http1RequestHandler<'_, S>,
@@ -23,23 +23,25 @@ where
     forward_to_upstream(
         handler.reader,
         handler.upstream_pool,
-        handler.parsed,
-        &handler.headers,
-        handler.body_plan,
-        handler.transport.binding(),
-        &ForwardTimeouts {
-            connect: handler.app.settings.upstream_connect_timeout(),
-            request_io: handler.request_body_timeout,
-            response_header: handler.response_header_timeout,
-            response_io: handler.response_body_timeout,
+        ForwardRequest {
+            request: handler.parsed,
+            headers: &handler.headers,
+            body_plan: handler.body_plan,
+            binding: handler.transport.binding(),
+            offer: handler.transport.offer(),
+            timeouts: &ForwardTimeouts {
+                connect: handler.app.settings.upstream_connect_timeout(),
+                request_io: handler.app.settings.request_body_idle_timeout(),
+                response_header: handler.app.settings.response_header_timeout(),
+                response_io: handler.response_body_timeout,
+            },
+            request_deadline: handler.request_deadline,
+            response_progress: &handler.response_progress,
+            expect_continue: handler.expect_continue,
+            decision,
+            peer: handler.peer,
+            app: handler.app,
         },
-        handler.request_deadline,
-        &handler.response_progress,
-        handler.expect_continue,
-        decision,
-        handler.peer,
-        handler.app.settings.max_request_body_size,
-        handler.app,
         &mut handler.log_tracker,
     )
     .await
@@ -61,21 +63,6 @@ where
         success.upstream_addr,
         success.reused_existing,
     )
-}
-
-pub(super) async fn handle_forward_success<S>(
-    handler: &mut Http1RequestHandler<'_, S>,
-    success: ForwardResult,
-) -> Result<ClientDisposition>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    if success.client_close {
-        shutdown_stream(handler.reader.get_mut(), handler.response_body_timeout).await?;
-        Ok(ClientDisposition::Close)
-    } else {
-        Ok(ClientDisposition::Continue)
-    }
 }
 
 pub(super) async fn respond_forward_error<S>(

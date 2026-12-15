@@ -97,12 +97,22 @@ impl AuthorizationToken {
 pub(crate) struct ResolvedAuthorizationPolicy {
     pub(crate) dynamic: DynamicPolicy,
     pub(crate) policy_version: Arc<str>,
-    pub(crate) expires_at: u64,
+    expires_at: u64,
     wall_valid_until: u64,
     valid_until: Instant,
 }
 
 impl ResolvedAuthorizationPolicy {
+    /// The policy lifetime is independent of the shorter cache lifetime.
+    pub(crate) fn expiry_deadline(&self) -> Instant {
+        let now = Instant::now();
+        let remaining = UNIX_EPOCH
+            .checked_add(Duration::from_secs(self.expires_at))
+            .and_then(|expiry| expiry.duration_since(SystemTime::now()).ok())
+            .unwrap_or_default();
+        now.checked_add(remaining).unwrap_or(now)
+    }
+
     fn is_valid(&self) -> bool {
         Instant::now() < self.valid_until
             && unix_now().is_some_and(|now| now < self.wall_valid_until)
@@ -706,6 +716,7 @@ impl PolicyResolver {
                         credential.credential_reference,
                         credential.protected_headers,
                         credential.body_access,
+                        url_pattern.as_ref().map(|pattern| pattern.scheme),
                     )
                 })
                 .transpose()?;

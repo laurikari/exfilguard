@@ -2064,11 +2064,15 @@ async fn h2_rejects_changed_malformed_and_duplicate_proxy_tokens() -> Result<()>
     Ok(())
 }
 
+const PING: &[u8; 6] = b"\x89\x80\x01\x02\x03\x04";
+const PONG: &[u8; 2] = b"\x8a\x00";
+
 /// A deterministic RFC 6455 origin. The first server frame shares the 101 write.
 async fn websocket_origin(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     requests: Arc<Mutex<Vec<String>>>,
+    warmup_closed: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
     let mut tls = acceptor.accept(stream).await?;
     let head = read_until_double_crlf(&mut tls).await?;
@@ -2081,13 +2085,18 @@ async fn websocket_origin(
             .await?;
         tls.flush().await?;
         let _ = tls.read_u8().await;
+        warmup_closed.notify_one();
+        return Ok(());
+    }
+    if head.starts_with("GET /opening/short ") {
+        tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 9\r\n\r\ndenied")
+            .await?;
+        tls.shutdown().await?;
         return Ok(());
     }
     if head.starts_with("GET /opening/") {
-        if head.starts_with("GET /opening/hints ") {
-            tls.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await?;
-            tls.flush().await?;
-        }
+        tls.write_all(b"HTTP/1.1 103 Early Hints\r\n\r\n").await?;
+        tls.flush().await?;
         let _ = tls.read_u8().await;
         return Ok(());
     }
@@ -2105,20 +2114,10 @@ async fn websocket_origin(
     opening.extend_from_slice(b"\x81\x05ready");
     tls.write_all(&opening).await?;
     loop {
-        let first = tls.read_u8().await?;
-        ensure!(first == 0x81, "expected text frame");
-        let length = tls.read_u8().await?;
-        ensure!((128..254).contains(&length), "expected short masked frame");
-        let mut mask = [0; 4];
-        tls.read_exact(&mut mask).await?;
-        let mut payload = vec![0; usize::from(length - 128)];
-        tls.read_exact(&mut payload).await?;
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
-        }
-        let event: Value = serde_json::from_slice(&payload)?;
-        ensure!(event["type"] == "response.create");
-        tls.write_all(b"\x81\x04done").await?;
+        let mut frame = [0; PING.len()];
+        tls.read_exact(&mut frame).await?;
+        ensure!(&frame == PING);
+        tls.write_all(PONG).await?;
     }
 }
 
@@ -2182,11 +2181,12 @@ struct WebSocketFixture {
     clients: String,
     policies: String,
     requests: Arc<Mutex<Vec<String>>>,
+    warmup_closed: Arc<tokio::sync::Notify>,
     services: AuthorizationFixture,
     task: JoinHandle<()>,
 }
 
-async fn websocket_fixture() -> Result<WebSocketFixture> {
+async fn websocket_fixture(request_total_timeout: u64) -> Result<WebSocketFixture> {
     let dirs = TestDirs::new()?;
     let ca = CertificateAuthority::load_builtin(&dirs.ca_dir)?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
@@ -2194,9 +2194,16 @@ async fn websocket_fixture() -> Result<WebSocketFixture> {
     let acceptor = TlsAcceptor::from(support::build_upstream_tls_config(&ca, "localhost")?);
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
+    let warmup_closed = Arc::new(tokio::sync::Notify::new());
+    let closed = warmup_closed.clone();
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(websocket_origin(stream, acceptor.clone(), captured.clone()));
+            tokio::spawn(websocket_origin(
+                stream,
+                acceptor.clone(),
+                captured.clone(),
+                closed.clone(),
+            ));
         }
     });
     let base = format!("wss://{authority}");
@@ -2236,6 +2243,7 @@ async fn websocket_fixture() -> Result<WebSocketFixture> {
             s.connect_tunnel_max_lifetime = 180;
             s.client_keepalive_idle_timeout = 240;
             s.response_header_timeout = 240;
+            s.request_total_timeout = request_total_timeout;
         })
         .spawn()
         .await?;
@@ -2245,6 +2253,7 @@ async fn websocket_fixture() -> Result<WebSocketFixture> {
         clients,
         policies,
         requests,
+        warmup_closed,
         services,
         task,
     })
@@ -2272,37 +2281,101 @@ async fn advance_clock(seconds: u64) {
     tokio::time::resume();
 }
 
-#[tokio::test]
-async fn websocket_api_sessions_enforce_both_policies_and_credential_limits() -> Result<()> {
-    let logs = LogCapture::new("info").await;
-    let WebSocketFixture {
-        harness,
-        authority,
-        clients,
-        policies,
-        requests,
-        services,
-        task,
-    } = websocket_fixture().await?;
-    for (host, path, delegated, status) in [
-        (authority.as_str(), "/unknown", true, 403),
-        (authority.as_str(), "/blocked", true, 403),
-        (authority.as_str(), "/credential?extra", true, 403),
-        (authority.as_str(), "/credential-other", true, 403),
-        (authority.as_str(), "/v1/responses", true, 403),
-        ("localhost:1", "/credential", true, 421),
+impl WebSocketFixture {
+    async fn offer(
+        &self,
+        delegated: bool,
+        path: &str,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + use<>> {
+        websocket_client(
+            &self.harness,
+            &self.authority,
+            &self.authority,
+            delegated,
+            path,
+        )
+        .await
+    }
+
+    async fn shutdown(self) {
+        self.harness.shutdown().await;
+        self.task.abort();
+    }
+}
+
+async fn read_switch(tls: &mut (impl AsyncRead + Unpin)) -> Result<()> {
+    let response = read_until_double_crlf(tls).await?;
+    assert!(response.starts_with("HTTP/1.1 101"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("sec-websocket-protocol: api")
+    );
+    let mut ready = [0; 7];
+    tls.read_exact(&mut ready).await?;
+    assert_eq!(&ready, b"\x81\x05ready");
+    Ok(())
+}
+
+async fn ping(tls: &mut (impl AsyncRead + AsyncWrite + Unpin)) -> Result<()> {
+    tls.write_all(PING).await?;
+    let mut reply = [0; PONG.len()];
+    tls.read_exact(&mut reply).await?;
+    assert_eq!(&reply, PONG);
+    Ok(())
+}
+
+fn check_origin_offer(head: &str, credential: &str) {
+    assert!(head.contains(credential));
+    let wire = head.to_ascii_lowercase();
+    assert!(!wire.contains("sec-websocket-extensions"));
+    for field in [
+        "connection: upgrade",
+        "upgrade: websocket",
+        "content-length: 0",
     ] {
-        let mut tls = websocket_client(&harness, &authority, host, delegated, path).await?;
+        assert_eq!(
+            wire.lines().filter(|line| *line == field).count(),
+            1,
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn websocket_handshake_enforces_both_policies_and_credential_limits() -> Result<()> {
+    let fixture = websocket_fixture(0).await?;
+    let invalid = fixture
+        .clients
+        .replace("[\"authorization\"]", "[\"Sec-WebSocket-Key\"]");
+    let err = fixture
+        .harness
+        .reload(&invalid, &fixture.policies)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("forbidden protected header"),
+        "{err}"
+    );
+    let authority = fixture.authority.as_str();
+    for (host, path, status) in [
+        (authority, "/unknown", 403),
+        (authority, "/blocked", 403),
+        (authority, "/credential?extra", 403),
+        (authority, "/credential-other", 403),
+        (authority, "/v1/responses", 403),
+        ("localhost:1", "/credential", 421),
+    ] {
+        let mut tls = websocket_client(&fixture.harness, authority, host, true, path).await?;
         let response = read_until_double_crlf(&mut tls).await?;
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status}")),
             "{path}: {response}"
         );
     }
-    assert!(requests.lock().unwrap().is_empty());
-    assert_eq!(services.credential_calls.load(Ordering::SeqCst), 0);
+    assert!(fixture.requests.lock().unwrap().is_empty());
+    assert_eq!(fixture.services.credential_calls.load(Ordering::SeqCst), 0);
     for (path, status) in [("/invalid", 502), ("/unauthorized", 401)] {
-        let mut tls = websocket_client(&harness, &authority, &authority, false, path).await?;
+        let mut tls = fixture.offer(false, path).await?;
         let response = read_until_double_crlf(&mut tls).await?;
         assert!(
             response.starts_with(&format!("HTTP/1.1 {status}")),
@@ -2314,176 +2387,169 @@ async fn websocket_api_sessions_enforce_both_policies_and_credential_limits() ->
             assert_eq!(&body, b"denied");
         }
     }
-    for (delegated, path, expected_reason) in [
-        (true, "/credential", "policy_reload"),
-        (true, "/credential", "authorization_expired"),
-        (false, "/v1/responses", "idle_timeout"),
-        (false, "/v1/responses", "max_lifetime"),
-        (false, "/v1/responses", "client_revoked"),
-    ] {
-        let mut tls = inspected_client(&harness, &authority, delegated).await?;
-        if expected_reason == "max_lifetime" {
-            tls.write_all(format!("GET /warmup HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
-                .await?;
-            tls.flush().await?;
-            assert!(
-                read_until_double_crlf(&mut tls)
-                    .await?
-                    .starts_with("HTTP/1.1 200")
-            );
-            advance_clock(130).await;
-        }
-        let log_start = logs.text().len();
-        send_offer(&mut tls, &authority, delegated, path).await?;
-        let response = read_until_double_crlf(&mut tls).await?;
-        assert!(response.starts_with("HTTP/1.1 101"), "{response}");
-        assert!(
-            response
-                .to_ascii_lowercase()
-                .contains("sec-websocket-protocol: api")
-        );
-        let mut ready = [0; 7];
-        tls.read_exact(&mut ready).await?;
-        assert_eq!(&ready, b"\x81\x05ready");
-        for input in ["first", "second"] {
-            let event = json!({"type":"response.create","input":input}).to_string();
-            let mask = [1, 2, 3, 4];
-            let mut frame = vec![0x81, 0x80 | event.len() as u8];
-            frame.extend(mask);
-            frame.extend(event.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
-            tls.write_all(&frame).await?;
-            let mut reply = [0; 6];
-            tls.read_exact(&mut reply).await?;
-            assert_eq!(&reply, b"\x81\x04done");
-        }
-        match expected_reason {
-            "policy_reload" => harness.reload(&clients, &policies)?,
-            "authorization_expired" => advance_clock(121).await,
-            "idle_timeout" => advance_clock(151).await,
-            "max_lifetime" => advance_clock(51).await,
-            "client_revoked" => harness.reload(
-                &clients.replace("name='local'", "name='replacement'"),
-                &policies,
-            )?,
-            _ => unreachable!(),
-        }
-        assert_websocket_closed(&mut tls).await?;
-        let report = logs
-            .wait_for(&format!("close_reason=\"{expected_reason}\""))
-            .await?;
-        let session_log = &report[log_start..];
-        let opening = session_log
-            .lines()
-            .find(|line| {
-                line.contains("status=101")
-                    && line.contains(&format!("authority=\"{authority}\""))
-                    && line.contains(&format!("path=\"{path}\""))
-            })
-            .context("missing opening record")?;
-        let id = opening
-            .split_whitespace()
-            .find(|field| field.starts_with("request_id="))
-            .context("missing request id")?;
-        assert!(
-            session_log.lines().any(|line| line.contains(id)
-                && line.contains(&format!("close_reason=\"{expected_reason}\""))),
-            "{session_log}"
-        );
-        assert!(!report.contains("client-key") && !report.contains(PROTECTED_VALUE));
-    }
-    let heads = requests.lock().unwrap().clone();
-    assert_eq!(heads.len(), 8);
-    assert!(heads[2].contains(PROTECTED_VALUE));
-    assert!(heads[3].contains(PROTECTED_VALUE));
-    assert!(heads[4].contains("Bearer client-key"));
-    assert!(
-        heads
-            .iter()
-            .all(|h| !h.to_ascii_lowercase().contains("sec-websocket-extensions"))
-    );
-    for head in heads.iter().filter(|h| !h.starts_with("GET /warmup ")) {
-        let wire = head.to_ascii_lowercase();
-        for field in [
-            "connection: upgrade",
-            "upgrade: websocket",
-            "content-length: 0",
-        ] {
-            assert_eq!(
-                wire.lines().filter(|line| *line == field).count(),
-                1,
-                "{field}"
-            );
-        }
-    }
-    assert_eq!(services.credential_calls.load(Ordering::SeqCst), 2);
-    harness.shutdown().await;
-    task.abort();
+    fixture.shutdown().await;
     Ok(())
 }
 
 #[tokio::test]
-async fn websocket_handshake_revocation_respects_response_commitment() -> Result<()> {
+async fn websocket_keeps_its_delegated_grant_across_policy_reload_until_expiry() -> Result<()> {
     let logs = LogCapture::new("info").await;
-    let WebSocketFixture {
-        harness,
-        authority,
-        clients,
-        policies,
-        requests,
-        task,
-        services: _services,
-    } = websocket_fixture().await?;
-    for (path, delegated, status, reason) in [
-        ("/opening/reload", false, 503, "policy_reload"),
-        ("/opening/expire", true, 403, "authorization_expired"),
-        ("/opening/hints", false, 103, "policy_reload"),
-    ] {
-        let mut tls = websocket_client(&harness, &authority, &authority, delegated, path).await?;
-        if status == 103 {
-            assert!(
-                read_until_double_crlf(&mut tls)
-                    .await?
-                    .starts_with("HTTP/1.1 103")
-            );
-        } else {
-            let prefix = format!("GET {path} ");
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while !requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|h| h.starts_with(&prefix))
-                {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await?;
-        }
-        if delegated {
-            advance_clock(121).await;
-        } else {
-            harness.reload(&clients, &policies)?;
-        }
-        if status == 103 {
-            assert_websocket_closed(&mut tls).await?;
-        } else {
-            assert!(
-                read_until_double_crlf(&mut tls)
-                    .await?
-                    .starts_with(&format!("HTTP/1.1 {status}"))
-            );
-        }
-        let report = logs.wait_for(&format!("error_reason=\"{reason}\"")).await?;
-        assert!(
-            report
-                .lines()
-                .any(|line| line.contains(&format!("path=\"{path}\""))
-                    && line.contains(&format!("error_reason=\"{reason}\""))
-                    && line.contains(&format!("status={status}"))),
-            "{report}"
-        );
-    }
-    harness.shutdown().await;
-    task.abort();
+    let fixture = websocket_fixture(0).await?;
+    let mut tls = fixture.offer(true, "/credential").await?;
+    read_switch(&mut tls).await?;
+    check_origin_offer(&fixture.requests.lock().unwrap()[0], PROTECTED_VALUE);
+    let credential_requests = fixture.services.credential_requests.lock().unwrap().clone();
+    assert_eq!(credential_requests[0]["finalized_request"]["scheme"], "wss");
+
+    let restricted = fixture.policies.replace("/credential*", "/other");
+    fixture.harness.reload(&fixture.clients, &restricted)?;
+    let mut denied = fixture.offer(true, "/credential").await?;
+    assert!(
+        read_until_double_crlf(&mut denied)
+            .await?
+            .starts_with("HTTP/1.1 403")
+    );
+    assert_eq!(fixture.services.credential_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    ping(&mut tls).await?;
+    // The policy cache and credential both expire after 30 seconds.
+    advance_clock(31).await;
+    ping(&mut tls).await?;
+    advance_clock(90).await;
+    assert_websocket_closed(&mut tls).await?;
+
+    let report = logs
+        .wait_for("close_reason=\"authorization_expired\"")
+        .await?;
+    let opening = report
+        .lines()
+        .find(|line| {
+            line.contains("status=101")
+                && line.contains(&format!("authority=\"{}\"", fixture.authority))
+                && line.contains("path=\"/credential\"")
+        })
+        .context("missing opening record")?;
+    let id = opening
+        .split_whitespace()
+        .find(|field| field.starts_with("request_id="))
+        .context("missing request id")?;
+    assert!(
+        report.lines().any(|line| line.contains(id)
+            && line.contains("close_reason=\"authorization_expired\"")
+            && line.contains("bytes_in=12 ")
+            && line.contains("bytes_out=11 ")),
+        "{report}"
+    );
+    assert!(!report.contains(PROTECTED_VALUE));
+    fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_preserves_the_request_target_and_obeys_connection_limits() -> Result<()> {
+    let logs = LogCapture::new("info").await;
+    let fixture = websocket_fixture(0).await?;
+    let authority = &fixture.authority;
+    let target = "/v1/%72esponses?model=test";
+    let mut tls = fixture.offer(false, target).await?;
+    read_switch(&mut tls).await?;
+    let head = fixture.requests.lock().unwrap()[0].clone();
+    assert!(head.starts_with(&format!("GET {target} HTTP/1.1")));
+    check_origin_offer(&head, "Bearer client-key");
+    advance_clock(151).await;
+    assert_websocket_closed(&mut tls).await?;
+    let report = logs.wait_for("close_reason=\"idle_timeout\"").await?;
+    assert!(!report.contains("client-key") && !report.contains("model=test"));
+
+    // The lifetime starts at TLS setup. The switch also retires the idle HTTP pool.
+    let mut tls = inspected_client(&fixture.harness, authority, false).await?;
+    tls.write_all(format!("GET /warmup HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .await?;
+    tls.flush().await?;
+    assert!(
+        read_until_double_crlf(&mut tls)
+            .await?
+            .starts_with("HTTP/1.1 200")
+    );
+    advance_clock(130).await;
+    send_offer(&mut tls, authority, false, "/v1/responses").await?;
+    read_switch(&mut tls).await?;
+    tokio::time::timeout(Duration::from_secs(2), fixture.warmup_closed.notified()).await?;
+    advance_clock(51).await;
+    assert_websocket_closed(&mut tls).await?;
+    let report = logs.wait_for("close_reason=\"max_lifetime\"").await?;
+    assert!(
+        !report
+            .lines()
+            .any(|line| line.contains("status=502") && line.contains(authority)),
+        "{report}"
+    );
+
+    let mut tls = fixture.offer(false, "/v1/responses").await?;
+    read_switch(&mut tls).await?;
+    fixture.harness.reload(
+        &fixture
+            .clients
+            .replace("name='local'", "name='replacement'"),
+        &fixture.policies,
+    )?;
+    assert_websocket_closed(&mut tls).await?;
+    fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_opening_honors_delegated_expiry_and_counts_partial_http_responses() -> Result<()>
+{
+    let logs = LogCapture::new("info").await;
+    let fixture = websocket_fixture(0).await?;
+    let mut tls = fixture.offer(true, "/opening/hints").await?;
+    let head = read_until_double_crlf(&mut tls).await?;
+    assert!(head.starts_with("HTTP/1.1 103"), "{head}");
+    advance_clock(121).await;
+    assert_websocket_closed(&mut tls).await?;
+    logs.wait_for("error_reason=\"authorization_expired\"")
+        .await?;
+
+    let mut tls = fixture.offer(false, "/opening/short").await?;
+    let head = read_until_double_crlf(&mut tls).await?;
+    assert!(
+        head.starts_with("HTTP/1.1 401") && head.contains("Date: "),
+        "{head}"
+    );
+    let mut body = [0; 6];
+    tls.read_exact(&mut body).await?;
+    assert_eq!(&body, b"denied");
+    assert_websocket_closed(&mut tls).await?;
+    let report = logs
+        .wait_for("error_reason=\"response_body_failed\"")
+        .await?;
+    let expected = format!("bytes_out={}", head.len() + body.len());
+    assert!(
+        report
+            .lines()
+            .any(|line| line.contains("path=\"/opening/short\"")
+                && line.contains("status=401")
+                && line.contains(&expected)),
+        "{report}"
+    );
+    fixture.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_early_hints_allow_a_final_timeout_response() -> Result<()> {
+    let fixture = websocket_fixture(10).await?;
+    let mut tls = fixture.offer(false, "/opening/hints").await?;
+    let head = read_until_double_crlf(&mut tls).await?;
+    assert!(head.starts_with("HTTP/1.1 103"), "{head}");
+    // A policy change during an authorized opening does not interrupt the exchange.
+    let restricted = fixture.policies.replace("/opening/**", "/other");
+    fixture.harness.reload(&fixture.clients, &restricted)?;
+    advance_clock(11).await;
+    let response =
+        tokio::time::timeout(Duration::from_secs(2), read_until_double_crlf(&mut tls)).await??;
+    assert!(response.starts_with("HTTP/1.1 504"), "{response}");
+    fixture.shutdown().await;
     Ok(())
 }

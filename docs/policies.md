@@ -377,16 +377,22 @@ also issue a WSS allow; injected credentials require a matching WSS
 selected subprotocol. It omits extension offers. Subsequent messages flow
 in both directions and the endpoint enforces operation-level permissions.
 
-The connection counts against the client's connection limit and uses
-`connect_tunnel_idle_timeout` and `connect_tunnel_max_lifetime`. A successful
-policy reload or delegated policy expiry closes it. The maximum lifetime runs
-from the end of the downstream TLS handshake. If the policy changes during
-the opening exchange, the proxy returns 503. If delegated authorization
-expires, it returns 403. Revoking the client identity or interrupting a
-response already in progress closes the connection immediately. The opening access record
-contains the request authority and follows `log_queries`. A closure event with
-the same request ID records elapsed time, bytes in both directions, and the
-close reason. Message contents and API keys are excluded from these events.
+A policy reload applies to new requests. Removing the matching allow leaves
+an already authorized handshake or open session running. Revoking the client
+identity or reaching the delegated policy's expiry closes the connection,
+including during the handshake.
+
+The connection counts against the client's connection limit. HTTP request
+timeouts apply through the handshake. After a successful switch,
+`connect_tunnel_idle_timeout` limits inactivity in both directions.
+`connect_tunnel_max_lifetime` runs from the end of the downstream TLS
+handshake, including time spent serving earlier HTTPS requests.
+
+The opening access record contains the request authority and follows
+`log_queries`. When the relay ends on EOF, error, idle timeout, or delegated
+policy expiry, it logs the request ID, elapsed time, byte counts, and reason.
+The connection handler logs client revocation and maximum lifetime separately.
+These events exclude message contents and API keys.
 
 ## HTTPS Modes
 

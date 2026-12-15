@@ -1,8 +1,4 @@
-use std::{
-    fmt,
-    net::IpAddr,
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, net::IpAddr, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
@@ -98,15 +94,7 @@ struct Binding {
     _metric: crate::metrics::ClientConnectionMetricGuard,
 }
 
-/// A supervisor can end the transport while an inner request is running.
-#[derive(Clone, Copy)]
-pub(crate) enum ConnectionCloseReason {
-    ClientRevoked,
-    MaxLifetime,
-}
-
 pub(crate) struct ConnectionSession {
-    close_reason: OnceLock<ConnectionCloseReason>,
     binding: Mutex<Option<Binding>>,
     pending: Mutex<Option<(OwnedSemaphorePermit, crate::metrics::MetricGuard)>>,
 }
@@ -122,20 +110,11 @@ impl fmt::Debug for ConnectionSession {
 impl ConnectionSession {
     pub(crate) fn new(pending: Option<OwnedSemaphorePermit>) -> Arc<Self> {
         Arc::new(Self {
-            close_reason: Default::default(),
             binding: Mutex::new(None),
             pending: Mutex::new(
                 pending.map(|permit| (permit, crate::metrics::track_authentication_pending())),
             ),
         })
-    }
-
-    pub(crate) fn mark_closing(&self, reason: ConnectionCloseReason) {
-        let _ = self.close_reason.set(reason);
-    }
-
-    pub(crate) fn close_reason(&self) -> Option<ConnectionCloseReason> {
-        self.close_reason.get().copied()
     }
 
     pub(crate) fn client_name(&self) -> Option<Arc<str>> {

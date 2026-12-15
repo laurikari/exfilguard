@@ -4,7 +4,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use http::header::HeaderName;
 
-use crate::config::{BodyAccess, HttpsMode, MethodMatch, Policy, Rule, RuleAction, UrlPattern};
+use crate::config::{
+    BodyAccess, HttpsMode, MethodMatch, Policy, Rule, RuleAction, Scheme, UrlPattern,
+};
 use crate::policy::Decision;
 use crate::policy::compile::compile_policy;
 use crate::policy::matcher::{Request, evaluate_policy, evaluate_tls_bump_preflight};
@@ -111,12 +113,13 @@ pub(crate) fn build_dynamic_credential(
     credential_reference: String,
     protected_headers: Vec<String>,
     body_access: BodyAccess,
+    scheme: Option<Scheme>,
 ) -> Result<DynamicCredential> {
     ensure!(
         !credential_reference.trim().is_empty(),
         "credential reference must not be empty"
     );
-    let protected_headers = parse_protected_headers(&protected_headers)?;
+    let protected_headers = parse_protected_headers(&protected_headers, scheme)?;
     Ok(DynamicCredential {
         credential_reference: Arc::from(credential_reference),
         protected_headers,
@@ -149,14 +152,6 @@ pub(crate) fn authorize_credential(
         }),
         "credential request is outside the client's local limit"
     );
-    ensure!(
-        request.scheme != crate::config::Scheme::Wss
-            || !dynamic
-                .protected_headers
-                .iter()
-                .any(|name| name.as_str().starts_with("sec-websocket-")),
-        "WebSocket negotiation headers cannot carry injected credentials"
-    );
     let credential_reference = dynamic.credential_reference.clone();
     let protected_headers = dynamic.protected_headers.clone();
     let body_access = dynamic.body_access;
@@ -169,7 +164,7 @@ pub(crate) fn authorize_credential(
     })))
 }
 
-fn parse_protected_headers(names: &[String]) -> Result<Arc<[HeaderName]>> {
+fn parse_protected_headers(names: &[String], scheme: Option<Scheme>) -> Result<Arc<[HeaderName]>> {
     ensure!(!names.is_empty(), "protected_headers must not be empty");
     let mut seen = HashSet::new();
     let mut parsed = Vec::with_capacity(names.len());
@@ -177,7 +172,7 @@ fn parse_protected_headers(names: &[String]) -> Result<Arc<[HeaderName]>> {
         let header = HeaderName::from_bytes(name.as_bytes())
             .with_context(|| format!("invalid protected header name '{name}'"))?;
         ensure!(
-            !is_forbidden_protected_header(header.as_str()),
+            !is_forbidden_protected_header(header.as_str(), scheme),
             "forbidden protected header '{}'",
             header.as_str()
         );
@@ -199,7 +194,7 @@ fn body_access_is_subset(dynamic: BodyAccess, local: BodyAccess) -> bool {
     dynamic == BodyAccess::None || local == BodyAccess::BoundedPayload
 }
 
-pub(crate) fn is_forbidden_protected_header(name: &str) -> bool {
+pub(crate) fn is_forbidden_protected_header(name: &str, scheme: Option<Scheme>) -> bool {
     matches!(
         crate::proxy::headers::classify_request_header(name),
         crate::proxy::headers::HeaderDisposition::Connection
@@ -207,7 +202,8 @@ pub(crate) fn is_forbidden_protected_header(name: &str) -> bool {
             | crate::proxy::headers::HeaderDisposition::ContentLength
             | crate::proxy::headers::HeaderDisposition::TransferEncoding
             | crate::proxy::headers::HeaderDisposition::Skip
-    ) || matches!(name, "expect" | "trailer" | "via" | "cookie" | "set-cookie")
+    ) || (scheme == Some(Scheme::Wss) && name.starts_with("sec-websocket-"))
+        || matches!(name, "expect" | "trailer" | "via" | "cookie" | "set-cookie")
 }
 
 pub(crate) fn make_dynamic_rule(
@@ -238,15 +234,23 @@ mod tests {
             "profile-a".to_string(),
             vec!["authorization".to_string()],
             BodyAccess::None,
+            None,
         )
         .unwrap();
         assert_eq!(accepted.credential_reference.as_ref(), "profile-a");
-        for forbidden in ["cookie", "X_Forwarded_For", "X-Forwarded_Host", "X_Real_IP"] {
+        for forbidden in [
+            "Sec-WebSocket-Key",
+            "cookie",
+            "X_Forwarded_For",
+            "X-Forwarded_Host",
+            "X_Real_IP",
+        ] {
             assert!(
                 build_dynamic_credential(
                     "profile-a".to_string(),
                     vec![forbidden.to_string()],
                     BodyAccess::None,
+                    Some(Scheme::Wss),
                 )
                 .is_err(),
                 "{forbidden}"

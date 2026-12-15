@@ -154,12 +154,20 @@ fn build_client_trie(clients: &[Client], matches: impl Fn(&Client) -> bool) -> C
 pub(crate) fn compile_policy(policy: &Policy) -> Result<CompiledPolicy> {
     let mut compiled_rules = Vec::with_capacity(policy.rules.len());
     for rule in policy.rules.iter() {
-        let methods = compile_methods(&rule.methods);
         let url = match &rule.url_pattern {
             Some(pattern) => Some(
                 compile_url_pattern(pattern).with_context(|| "failed to compile URL pattern")?,
             ),
             None => None,
+        };
+        // The only valid WSS handshake is GET, including for an ANY rule.
+        let methods = if url
+            .as_ref()
+            .is_some_and(|url| url.scheme == crate::config::Scheme::Wss)
+        {
+            MethodMask::from_methods(&[http::Method::GET])
+        } else {
+            compile_methods(&rule.methods)
         };
         let cache = compile_cache_config(rule);
 

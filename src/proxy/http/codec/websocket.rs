@@ -5,8 +5,7 @@ use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderName, Method, StatusCode};
 
-use super::{ConnectionOverride, Http1HeaderAccumulator, Http1HeaderLine, Http1ResponseHead};
-use crate::proxy::http::forward::ResponseBodyPlan;
+use super::{Http1HeaderAccumulator, Http1HeaderLine, Http1ResponseHead};
 
 fn values<'a>(
     headers: impl Iterator<Item = &'a Http1HeaderLine>,
@@ -63,7 +62,7 @@ impl WebSocketOffer {
         })
     }
 
-    pub fn switching_response(&self, head: &Http1ResponseHead) -> Result<Vec<u8>> {
+    pub fn validate_response(&self, head: &Http1ResponseHead) -> Result<()> {
         let fields = |name| values(head.headers.iter(), name);
         let mut upgrade = false;
         for value in fields("connection") {
@@ -96,7 +95,7 @@ impl WebSocketOffer {
                 "invalid WebSocket subprotocol"
             );
         }
-        Ok(head.encode(ResponseBodyPlan::Empty, Some(ConnectionOverride::WebSocket)))
+        Ok(())
     }
 }
 
@@ -173,7 +172,7 @@ mod tests {
                 2048,
             )
             .await?;
-            assert_eq!(offer.switching_response(&head).is_ok(), valid, "{fields}");
+            assert_eq!(offer.validate_response(&head).is_ok(), valid, "{fields}");
         }
         Ok(())
     }

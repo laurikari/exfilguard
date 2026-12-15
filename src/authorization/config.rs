@@ -225,7 +225,10 @@ impl AuthorizationSettings {
                         )
                     })?;
                     ensure!(
-                        !super::policy::is_forbidden_protected_header(name.as_str()),
+                        !super::policy::is_forbidden_protected_header(
+                            name.as_str(),
+                            Some(limit.origin_scope.scheme)
+                        ),
                         "client '{}' credential_limit[{index}] contains forbidden protected header '{}'",
                         client.name,
                         name.as_str()

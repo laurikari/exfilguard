@@ -1,31 +1,25 @@
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Instant, SystemTime};
 
 use anyhow::Result;
-use http::{Method, StatusCode};
+use http::StatusCode;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
 use crate::authorization::FinalizedRequestV1;
 use crate::io_util::{CountingWriter, write_all_with_timeout};
-use crate::proxy::AppContext;
-use crate::proxy::forward_error::{RequestTimeout, ResponseAlreadyStarted};
-use crate::proxy::forward_limits::{RequestDeadline, ResponseProgress};
-use crate::proxy::policy_eval::AllowDecision;
-use crate::proxy::request::ParsedRequest;
+use crate::proxy::forward_error::ResponseAlreadyStarted;
 use crate::util::timeout_with_context;
 
 use super::cache::{CacheResponse, prepare_cache_write};
 use super::request::{build_upstream_request, send_continue_if_needed};
 use super::response::{ResponseBodyPlan, determine_response_body_plan, read_final_response_head};
-use super::{ForwardStats, ForwardTimeouts};
+use super::{Disposition, ForwardRequest, ForwardStats};
 use crate::proxy::http::body::{BodyPlan, stream_chunked_body, stream_fixed_body};
-use crate::proxy::http::codec::{ConnectionOverride, Http1HeaderAccumulator};
+use crate::proxy::http::codec::ConnectionOverride;
 use crate::proxy::http::upstream::UpstreamConnection;
 
 pub(crate) enum UpstreamIo {
@@ -75,34 +69,34 @@ impl AsyncWrite for UpstreamIo {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_with_connection<S>(
     client_reader: &mut BufReader<S>,
     connection: &mut UpstreamConnection,
-    request: &ParsedRequest,
-    headers: &Http1HeaderAccumulator,
-    body_plan: BodyPlan,
-    timeouts: &ForwardTimeouts,
-    request_deadline: RequestDeadline,
-    response_progress: &ResponseProgress,
-    expect_continue: bool,
-    peer: SocketAddr,
-    max_request_body_size: usize,
-    request_close: bool,
-    max_response_header_bytes: usize,
-    decision: &AllowDecision,
-    app: &AppContext,
+    req: ForwardRequest<'_>,
     finalized: Option<FinalizedRequestV1>,
-) -> Result<(ForwardStats, bool, bool)>
+) -> Result<(ForwardStats, Disposition<Vec<u8>>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let ForwardRequest {
+        request,
+        headers,
+        body_plan,
+        offer,
+        timeouts,
+        request_deadline,
+        response_progress,
+        expect_continue,
+        decision,
+        peer,
+        app,
+        ..
+    } = req;
+    let max_response_header_bytes = app.settings.max_response_header_size;
     let request_deadline = request_deadline.instant();
     let request_bytes = Zeroizing::new(match finalized.as_ref() {
         Some(finalized) => finalized.encode_http1_head(),
-        None => {
-            build_upstream_request(request, headers, request_close, &body_plan, expect_continue)
-        }
+        None => build_upstream_request(request, headers, &body_plan, offer),
     });
     let upstream_request_instant = Instant::now();
     write_all_with_timeout(
@@ -135,7 +129,7 @@ where
         .await?;
 
         match body_plan {
-            BodyPlan::Empty => 0,
+            BodyPlan::Empty | BodyPlan::Fixed(0) => 0,
             BodyPlan::Fixed(length) => {
                 stream_fixed_body(
                     client_reader,
@@ -155,7 +149,7 @@ where
                     timeouts.request_io,
                     request_deadline,
                     peer,
-                    max_request_body_size,
+                    app.settings.max_request_body_size,
                     app.settings.max_request_header_size,
                 )
                 .await?
@@ -172,38 +166,34 @@ where
     .await?;
 
     let mut upstream_reader = BufReader::new(&mut connection.stream);
-    let head_fut = read_final_response_head(
+    let (mut head, informational_bytes) = read_final_response_head(
         &mut upstream_reader,
         client_reader.get_mut(),
         timeouts,
         connection.peer,
         max_response_header_bytes,
-    );
-    let (mut head, informational_bytes) = if let Some(deadline) = request_deadline {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(RequestTimeout.into());
-        }
-        let remaining = deadline - now;
-        match timeout(remaining, head_fut).await {
-            Ok(result) => result?,
-            Err(_) => return Err(RequestTimeout.into()),
-        }
-    } else {
-        head_fut.await?
-    };
+        offer,
+    )
+    .await?;
     let response_instant = Instant::now();
     let response_time = SystemTime::now();
     head.normalize_date(response_time);
     let response_delay = response_instant.saturating_duration_since(upstream_request_instant);
     let response_body_plan = determine_response_body_plan(&request.method, head.status, &head);
 
-    let mut client_close = request_close || head.connection_close;
-    if matches!(response_body_plan, ResponseBodyPlan::UntilClose)
+    let disposition = if head.status == StatusCode::SWITCHING_PROTOCOLS {
+        // The reader can already contain the first bytes of the upgraded stream.
+        Disposition::Upgrade(upstream_reader.buffer().to_vec())
+    } else if offer.is_some()
+        || headers.wants_connection_close()
+        || head.connection_close
+        || matches!(response_body_plan, ResponseBodyPlan::UntilClose)
         || (head.status == StatusCode::RESET_CONTENT && head.content_length.is_none())
     {
-        client_close = true;
-    }
+        Disposition::Close
+    } else {
+        Disposition::Continue
+    };
 
     let cache_state = prepare_cache_write(
         decision,
@@ -222,10 +212,10 @@ where
     )
     .await;
 
-    let override_connection = if client_close {
-        Some(ConnectionOverride::Close)
-    } else {
-        None
+    let override_connection = match disposition {
+        Disposition::Upgrade(_) => Some(ConnectionOverride::WebSocket),
+        Disposition::Close => Some(ConnectionOverride::Close),
+        Disposition::Continue => None,
     };
 
     let encoded_head = head.encode(response_body_plan, override_connection);
@@ -289,14 +279,6 @@ where
 
     response_progress.mark_complete();
 
-    drop(upstream_reader);
-
-    // Avoid reusing upstream after HEAD: some servers incorrectly send a body,
-    // which would desync the next response on a keep-alive connection.
-    let reuse_upstream = request.method != Method::HEAD
-        && !client_close
-        && !matches!(response_body_plan, ResponseBodyPlan::UntilClose);
-
     Ok((
         ForwardStats {
             bytes_to_client,
@@ -304,7 +286,6 @@ where
             client_body_bytes,
             cache_store,
         },
-        reuse_upstream,
-        client_close,
+        disposition,
     ))
 }

@@ -243,8 +243,7 @@ mod tests {
         let target = "http://[fd00:1234::1]:8080/data";
         let parsed = parse_http1_request(method, target, None, Scheme::Http)?;
         let headers = Http1HeaderAccumulator::new(2048);
-        let request_bytes =
-            build_upstream_request(&parsed, &headers, false, &BodyPlan::Empty, false);
+        let request_bytes = build_upstream_request(&parsed, &headers, &BodyPlan::Empty, None);
         let request_text = String::from_utf8(request_bytes)?;
         assert!(request_text.contains("Host: [fd00:1234::1]:8080"));
         assert!(request_text.starts_with("GET /data HTTP/1.1"));
@@ -261,8 +260,7 @@ mod tests {
             Scheme::Https,
         )?;
         let headers = Http1HeaderAccumulator::new(2048);
-        let request_bytes =
-            build_upstream_request(&parsed, &headers, false, &BodyPlan::Fixed(3), false);
+        let request_bytes = build_upstream_request(&parsed, &headers, &BodyPlan::Fixed(3), None);
         let request_text = String::from_utf8(request_bytes)?;
         assert!(request_text.contains("Host: example.com:443\r\n"));
         Ok(())
@@ -277,8 +275,7 @@ mod tests {
         headers.push_line("Expect: 100-continue\r\n")?;
         headers.push_line("\r\n")?;
 
-        let request_bytes =
-            build_upstream_request(&parsed, &headers, false, &BodyPlan::Fixed(1), true);
+        let request_bytes = build_upstream_request(&parsed, &headers, &BodyPlan::Fixed(1), None);
         let request_text = String::from_utf8(request_bytes)?;
         assert!(!request_text.contains("Expect:"));
         Ok(())
@@ -295,8 +292,7 @@ mod tests {
         headers.push_line("Accept: */*\r\n")?;
         headers.push_line("\r\n")?;
 
-        let request_bytes =
-            build_upstream_request(&parsed, &headers, false, &BodyPlan::Empty, false);
+        let request_bytes = build_upstream_request(&parsed, &headers, &BodyPlan::Empty, None);
         let request_text = String::from_utf8(request_bytes)?;
         assert!(!request_text.contains("Connection:"));
         assert!(!request_text.contains("Keep-Alive:"));

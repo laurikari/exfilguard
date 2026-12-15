@@ -13,7 +13,7 @@ use tracing::debug;
 
 use crate::{
     config::Scheme,
-    proxy::{AppContext, connect::ResolvedTarget, request::ParsedRequest, upstream},
+    proxy::{AppContext, request::ParsedRequest, upstream},
 };
 
 use super::forward::UpstreamIo;
@@ -139,26 +139,6 @@ impl UpstreamConnection {
             self.idle = false;
             crate::metrics::dec_upstream_connections_idle();
         }
-    }
-
-    pub(super) async fn connect(
-        request: &ParsedRequest,
-        app: &AppContext,
-        connect_timeout: Duration,
-        binding: Option<&ResolvedTarget>,
-    ) -> Result<Self> {
-        let port = request
-            .port
-            .unwrap_or_else(|| request.scheme.default_port());
-        let addresses = upstream::resolve_or_use_binding(
-            &request.host,
-            port,
-            binding,
-            app.upstream_resolver(),
-            app.settings.dns_resolve_timeout(),
-        )
-        .await?;
-        Self::connect_resolved(request, app, connect_timeout, &addresses).await
     }
 
     pub(super) async fn connect_resolved(

@@ -867,7 +867,7 @@ impl RequestHandler for Http2RequestHandler {
             }) => {
                 let stats = self.build_allow_log_stats(&success);
                 log_allow_success(
-                    log,
+                    &log,
                     &decision,
                     stats,
                     Some(cache_lookup),

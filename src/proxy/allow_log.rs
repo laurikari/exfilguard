@@ -14,7 +14,7 @@ pub struct AllowLogStats {
 }
 
 pub fn log_allow_success(
-    log: RequestLogContext,
+    log: &RequestLogContext,
     allow: &AllowDecision,
     stats: AllowLogStats,
     cache_lookup: Option<&str>,

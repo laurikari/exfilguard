@@ -735,10 +735,13 @@ Inspected HTTP/1.1 WebSocket sessions require an explicit `wss://` rule.
 The outer CONNECT is transport preflight. The inner GET authorizes a
 bidirectional session at the bound endpoint. One session can carry multiple
 application operations. Operators delegate those operations to the endpoint and
-its credential. A validated switch uses a dedicated upstream connection and
-the tunnel idle limit. The inspected connection owns the maximum lifetime,
-including time spent serving earlier HTTPS requests. Policy reload and
-delegated policy expiry apply from the opening exchange through closure.
+its credential. The handshake uses ordinary HTTP forwarding, including
+delegated authorization and credential preparation, on a dedicated connection.
+Only a validated 101 ends HTTP processing and starts an opaque relay. A policy
+reload affects subsequent requests. As with other accepted requests, an
+in-progress handshake or session keeps its authorization. Delegated policy
+expiry and client revocation still close the connection. The relay uses the
+tunnel idle limit and shares the inspected connection's maximum lifetime.
 Other HTTP/1.1 upgrades receive 501 after client authentication. Established
 CONNECT tunnels remain opaque.
 

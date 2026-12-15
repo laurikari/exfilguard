@@ -2,8 +2,6 @@ mod cache;
 mod connection;
 mod request;
 mod response;
-mod websocket;
-pub(super) use websocket::{WebSocketRequest, open_websocket};
 
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -23,7 +21,7 @@ use crate::proxy::policy_eval::AllowDecision;
 use crate::proxy::request::ParsedRequest;
 
 use super::body::{BodyPlan, BodyTooLarge, buffer_chunked_body, buffer_fixed_body};
-use super::codec::Http1HeaderAccumulator;
+use super::codec::{Http1HeaderAccumulator, WebSocketOffer};
 use super::upstream::{UpstreamConnection, UpstreamKey, UpstreamPool};
 
 pub(crate) use connection::UpstreamIo;
@@ -64,233 +62,190 @@ pub struct ForwardStats {
     pub cache_store: CacheStoreResult,
 }
 
-pub struct ForwardResult {
+pub(super) enum Disposition<T> {
+    Continue,
+    Close,
+    Upgrade(T),
+}
+
+pub(super) struct UpgradedConnection {
+    pub connection: UpstreamConnection,
+    pub prefetched: Vec<u8>,
+}
+
+pub(super) struct ForwardResult {
     pub stats: ForwardStats,
-    pub client_close: bool,
+    pub disposition: Disposition<Box<UpgradedConnection>>,
     pub upstream_addr: SocketAddr,
     pub reused_existing: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn forward_to_upstream<S>(
-    client_reader: &mut BufReader<S>,
+#[derive(Clone, Copy)]
+pub(super) struct ForwardRequest<'a> {
+    pub request: &'a ParsedRequest,
+    pub headers: &'a Http1HeaderAccumulator,
+    pub body_plan: BodyPlan,
+    pub binding: Option<&'a ResolvedTarget>,
+    pub offer: Option<&'a WebSocketOffer>,
+    pub timeouts: &'a ForwardTimeouts,
+    pub request_deadline: RequestDeadline,
+    pub response_progress: &'a ResponseProgress,
+    pub expect_continue: bool,
+    pub decision: &'a AllowDecision,
+    pub peer: SocketAddr,
+    pub app: &'a AppContext,
+}
+
+pub(super) async fn forward_to_upstream<S>(
+    client: &mut BufReader<S>,
     pool: &mut UpstreamPool,
-    request: &ParsedRequest,
-    headers: &Http1HeaderAccumulator,
-    body_plan: BodyPlan,
-    connect_binding: Option<&ResolvedTarget>,
-    timeouts: &ForwardTimeouts,
-    request_deadline: RequestDeadline,
-    response_progress: &ResponseProgress,
-    expect_continue: bool,
-    decision: &AllowDecision,
-    peer: SocketAddr,
-    max_request_body_size: usize,
-    app: &AppContext,
+    req: ForwardRequest<'_>,
     log_tracker: &mut AllowLogTracker,
 ) -> Result<ForwardResult>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    if let Some(credential) = decision
-        .authorization
-        .as_ref()
-        .and_then(|authorization| authorization.credential.as_ref())
-    {
-        return forward_credential_request(
-            client_reader,
-            pool,
-            request,
-            headers,
-            body_plan,
-            connect_binding,
-            timeouts,
-            request_deadline,
-            response_progress,
-            expect_continue,
-            decision,
-            credential,
-            peer,
-            app,
-            log_tracker,
-        )
-        .await;
+    let ForwardRequest {
+        request,
+        decision,
+        timeouts,
+        app,
+        ..
+    } = req;
+    let authorization = decision.authorization.as_ref();
+    let credential = authorization.and_then(|auth| auth.credential.as_deref());
+    if let Some(credential) = credential {
+        if req.expect_continue {
+            return Err(
+                crate::proxy::forward_error::CredentialRequestRejected::expectation_failed().into(),
+            );
+        }
+        if credential.body_access == BodyAccess::None && !req.body_plan.is_definitely_empty() {
+            return Err(
+                crate::proxy::forward_error::CredentialRequestRejected::body_not_allowed().into(),
+            );
+        }
     }
 
-    let authorization_context = decision
-        .authorization
-        .as_ref()
-        .map(|authorization| authorization.token.hash());
-    let key = UpstreamKey::from_request(request, authorization_context);
-    let request_close = headers.wants_connection_close();
-    let (mut connection, reused_existing) = match pool.take(&key) {
-        Some(conn) => {
-            debug!(
-                host = %conn.host,
-                port = conn.port,
-                scheme = ?conn.scheme,
-                "reusing upstream connection"
-            );
-            crate::metrics::record_pool_reuse(true);
-            (conn, true)
-        }
-        None => {
+    // Credentials and protocol upgrades always get a dedicated connection.
+    let pool_key = (credential.is_none() && req.offer.is_none())
+        .then(|| UpstreamKey::from_request(request, authorization.map(|auth| auth.token.hash())));
+    let mut cached = pool_key.as_ref().and_then(|key| pool.take(key));
+    loop {
+        let reused_existing = cached.is_some();
+        let (mut connection, finalized) = if let Some(conn) = cached.take() {
+            debug!(host = %conn.host, port = conn.port, scheme = ?conn.scheme,
+                "reusing upstream connection");
+            (conn, None)
+        } else {
+            // Validate the destination before asking the service for credentials.
+            let port = request
+                .port
+                .unwrap_or_else(|| request.scheme.default_port());
+            let addresses = crate::proxy::upstream::resolve_or_use_binding(
+                &request.host,
+                port,
+                req.binding,
+                app.upstream_resolver(),
+                app.settings.dns_resolve_timeout(),
+            )
+            .await?;
+            let finalized = match credential {
+                Some(credential) => {
+                    Some(prepare_credential_request(client, req, credential, log_tracker).await?)
+                }
+                None => None,
+            };
             crate::metrics::record_pool_miss();
-            let conn = UpstreamConnection::connect(request, app, timeouts.connect, connect_binding)
-                .await?;
-            crate::metrics::record_pool_reuse(false);
-            (conn, false)
-        }
-    };
+            let conn =
+                UpstreamConnection::connect_resolved(request, app, timeouts.connect, &addresses)
+                    .await?;
+            (conn, finalized)
+        };
+        crate::metrics::record_pool_reuse(reused_existing);
+        let upstream_addr = connection.peer;
+        let result =
+            connection::forward_with_connection(client, &mut connection, req, finalized).await;
+        let (stats, disposition) = match result {
+            Ok(response) => response,
+            Err(err) => {
+                if let Err(shutdown_err) = connection.shutdown(timeouts.response_io).await {
+                    debug!(%upstream_addr, error = %shutdown_err, "failed to shutdown upstream connection after error");
+                }
+                if should_retry_reused_connection(
+                    reused_existing,
+                    &request.method,
+                    req.body_plan,
+                    req.response_progress,
+                    &err,
+                ) {
+                    debug!(%upstream_addr, error = %err, "retrying request on a fresh upstream connection after stale keep-alive reuse");
+                    continue;
+                }
+                return Err(err);
+            }
+        };
+        let disposition = match disposition {
+            Disposition::Upgrade(prefetched) => {
+                Disposition::Upgrade(Box::new(UpgradedConnection {
+                    connection,
+                    prefetched,
+                }))
+            }
+            Disposition::Continue | Disposition::Close => {
+                let keep_alive = matches!(disposition, Disposition::Continue);
+                // Some origins send a body after HEAD, desynchronizing the next response.
+                if keep_alive
+                    && request.method != Method::HEAD
+                    && let Some(key) = pool_key
+                {
+                    pool.put(key, connection, timeouts.response_io);
+                } else if let Err(err) = connection.shutdown(timeouts.response_io).await {
+                    debug!(%upstream_addr, error = %err, "failed to shutdown upstream connection after response");
+                }
+                if keep_alive {
+                    Disposition::Continue
+                } else {
+                    Disposition::Close
+                }
+            }
+        };
+        return Ok(ForwardResult {
+            stats,
+            disposition,
+            upstream_addr,
+            reused_existing,
+        });
+    }
+}
 
-    let outcome = connection::forward_with_connection(
-        client_reader,
-        &mut connection,
+async fn prepare_credential_request<S>(
+    client_reader: &mut BufReader<S>,
+    req: ForwardRequest<'_>,
+    credential: &crate::authorization::policy::CredentialAuthorization,
+    log_tracker: &mut AllowLogTracker,
+) -> Result<FinalizedRequestV1>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let ForwardRequest {
         request,
         headers,
         body_plan,
         timeouts,
         request_deadline,
-        response_progress,
-        expect_continue,
         peer,
-        max_request_body_size,
-        request_close,
-        app.settings.max_response_header_size,
-        decision,
         app,
-        None,
-    )
-    .await;
-
-    match outcome {
-        Err(err)
-            if should_retry_reused_connection(
-                reused_existing,
-                &request.method,
-                body_plan,
-                response_progress,
-                &err,
-            ) =>
-        {
-            debug!(
-                host = %connection.host,
-                port = connection.port,
-                scheme = ?connection.scheme,
-                error = %err,
-                "retrying request on a fresh upstream connection after stale keep-alive reuse"
-            );
-            if let Err(shutdown_err) = connection.shutdown(timeouts.response_io).await {
-                debug!(
-                    host = %connection.host,
-                    port = connection.port,
-                    scheme = ?connection.scheme,
-                    error = %shutdown_err,
-                    "failed to shutdown stale upstream connection before retry"
-                );
-            }
-
-            crate::metrics::record_pool_miss();
-            let mut fresh_connection =
-                UpstreamConnection::connect(request, app, timeouts.connect, connect_binding)
-                    .await?;
-            crate::metrics::record_pool_reuse(false);
-
-            let retry_outcome = connection::forward_with_connection(
-                client_reader,
-                &mut fresh_connection,
-                request,
-                headers,
-                body_plan,
-                timeouts,
-                request_deadline,
-                response_progress,
-                expect_continue,
-                peer,
-                max_request_body_size,
-                request_close,
-                app.settings.max_response_header_size,
-                decision,
-                app,
-                None,
-            )
-            .await;
-
-            finalize_forward_attempt(
-                pool,
-                key,
-                fresh_connection,
-                retry_outcome,
-                timeouts.response_io,
-                false,
-            )
-            .await
-        }
-        _ => {
-            finalize_forward_attempt(
-                pool,
-                key,
-                connection,
-                outcome,
-                timeouts.response_io,
-                reused_existing,
-            )
-            .await
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn forward_credential_request<S>(
-    client_reader: &mut BufReader<S>,
-    pool: &mut UpstreamPool,
-    request: &ParsedRequest,
-    headers: &Http1HeaderAccumulator,
-    body_plan: BodyPlan,
-    connect_binding: Option<&ResolvedTarget>,
-    timeouts: &ForwardTimeouts,
-    request_deadline: RequestDeadline,
-    response_progress: &ResponseProgress,
-    expect_continue: bool,
-    decision: &AllowDecision,
-    credential: &crate::authorization::policy::CredentialAuthorization,
-    peer: SocketAddr,
-    app: &AppContext,
-    log_tracker: &mut AllowLogTracker,
-) -> Result<ForwardResult>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if expect_continue {
-        return Err(
-            crate::proxy::forward_error::CredentialRequestRejected::expectation_failed().into(),
-        );
-    }
-    if credential.body_access == BodyAccess::None && !body_plan.is_definitely_empty() {
-        return Err(
-            crate::proxy::forward_error::CredentialRequestRejected::body_not_allowed().into(),
-        );
-    }
-    let port = request
-        .port
-        .unwrap_or_else(|| request.scheme.default_port());
-    let addresses = crate::proxy::upstream::resolve_or_use_binding(
-        &request.host,
-        port,
-        connect_binding,
-        app.upstream_resolver(),
-        app.settings.dns_resolve_timeout(),
-    )
-    .await?;
-
+        ..
+    } = req;
+    let authorization = app
+        .authorization
+        .as_ref()
+        .expect("credential decision requires authorization services");
+    let body_limit = authorization.buffered_body_limit(app.settings.max_request_body_size);
     let buffered_body = match body_plan {
         BodyPlan::Empty | BodyPlan::Fixed(0) => None,
         BodyPlan::Fixed(length) => {
-            let authorization = app
-                .authorization
-                .as_ref()
-                .expect("credential decision requires authorization services");
-            let body_limit = authorization.buffered_body_limit(app.settings.max_request_body_size);
             if length > body_limit {
                 return Err(BodyTooLarge { bytes_read: 0 }.into());
             }
@@ -305,45 +260,33 @@ where
             Some(BufferedBody::new(bytes, wire_bytes, permit))
         }
         BodyPlan::Chunked => {
-            let authorization = app
-                .authorization
-                .as_ref()
-                .expect("credential decision requires authorization services");
-            let reservation = authorization.buffered_body_limit(app.settings.max_request_body_size);
-            let permit = authorization.reserve_buffered_body(reservation).await?;
+            let permit = authorization.reserve_buffered_body(body_limit).await?;
             let (bytes, wire_bytes) = buffer_chunked_body(
                 client_reader,
                 timeouts.request_io,
                 request_deadline.instant(),
                 peer,
-                reservation,
+                body_limit,
                 app.settings.max_request_header_size,
             )
             .await?;
             Some(BufferedBody::new(bytes, wire_bytes, permit))
         }
     };
-    let declared_content_length = match body_plan {
-        BodyPlan::Fixed(length) => Some(length),
-        BodyPlan::Empty | BodyPlan::Chunked => None,
-    };
     let client_body_bytes = buffered_body.as_ref().map_or(0, BufferedBody::wire_bytes);
     log_tracker.record_client_body_bytes(client_body_bytes);
     let mut finalized = FinalizedRequestV1::new(
         request,
-        headers
-            .forward_headers()
+        request::upstream_headers(headers, req.offer)
             .map(|header| (header.header_name().clone(), header.header_value().clone())),
-        declared_content_length,
+        headers.content_length(),
         buffered_body,
         credential.protected_headers.clone(),
         FinalizedProtocol::Http1,
         app.settings.max_request_header_size,
     )
     .map_err(crate::proxy::forward_error::credential_finalization_failed)?;
-    app.authorization
-        .as_ref()
-        .expect("credential decision requires authorization services")
+    authorization
         .prepare_headers(
             credential,
             &mut finalized,
@@ -353,77 +296,7 @@ where
         .await
         .map_err(crate::proxy::forward_error::credential_preparation_failed)?;
 
-    crate::metrics::record_pool_miss();
-    crate::metrics::record_pool_reuse(false);
-    let mut connection =
-        UpstreamConnection::connect_resolved(request, app, timeouts.connect, &addresses).await?;
-    let outcome = connection::forward_with_connection(
-        client_reader,
-        &mut connection,
-        request,
-        headers,
-        body_plan,
-        timeouts,
-        request_deadline,
-        response_progress,
-        false,
-        peer,
-        app.settings.max_request_body_size,
-        headers.wants_connection_close(),
-        app.settings.max_response_header_size,
-        decision,
-        app,
-        Some(finalized),
-    )
-    .await
-    .map(|(stats, _reuse_upstream, client_close)| (stats, false, client_close));
-    let key = UpstreamKey::from_request(request, Some(credential.token.hash()));
-    finalize_forward_attempt(pool, key, connection, outcome, timeouts.response_io, false).await
-}
-
-async fn finalize_forward_attempt(
-    pool: &mut UpstreamPool,
-    key: UpstreamKey,
-    mut connection: UpstreamConnection,
-    outcome: Result<(ForwardStats, bool, bool)>,
-    shutdown_timeout: Duration,
-    reused_existing: bool,
-) -> Result<ForwardResult> {
-    let upstream_addr = connection.peer;
-
-    match outcome {
-        Ok((stats, reuse_upstream, client_close)) => {
-            if reuse_upstream {
-                pool.put(key, connection, shutdown_timeout);
-            } else if let Err(err) = connection.shutdown(shutdown_timeout).await {
-                debug!(
-                    host = %connection.host,
-                    port = connection.port,
-                    scheme = ?connection.scheme,
-                    error = %err,
-                    "failed to shutdown upstream connection after response"
-                );
-            }
-            Ok(ForwardResult {
-                stats,
-                client_close,
-                upstream_addr,
-                reused_existing,
-            })
-        }
-        Err(err) => {
-            if let Err(shutdown_err) = connection.shutdown(shutdown_timeout).await {
-                debug!(
-                    host = %connection.host,
-                    port = connection.port,
-                    scheme = ?connection.scheme,
-                    error = %shutdown_err,
-                    "failed to shutdown upstream connection after error"
-                );
-            }
-            Err(err)
-        }
-    }
+    Ok(finalized)
 }
 
 fn should_retry_reused_connection(
@@ -435,7 +308,7 @@ fn should_retry_reused_connection(
 ) -> bool {
     if !reused_existing
         || !is_standard_idempotent_method(method)
-        || !matches!(body_plan, BodyPlan::Empty)
+        || !body_plan.is_definitely_empty()
         || response_progress.has_started()
         || err.downcast_ref::<InformationalResponseStarted>().is_some()
     {
