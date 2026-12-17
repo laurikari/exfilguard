@@ -8,7 +8,7 @@ use rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
-    server::{NoServerSessionStorage, ProducesTickets},
+    server::NoServerSessionStorage,
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -86,24 +86,6 @@ struct ServerIdentity {
     validity: CertificateValidity,
 }
 
-#[derive(Debug)]
-struct DisabledTickets;
-
-impl ProducesTickets for DisabledTickets {
-    fn enabled(&self) -> bool {
-        false
-    }
-    fn lifetime(&self) -> u32 {
-        0
-    }
-    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
-        None
-    }
-}
-
 impl ServerIdentity {
     fn from_files(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<Self> {
         let chain = vault::read_public_certificate_bundle(cert)?
@@ -149,7 +131,11 @@ impl ServerIdentity {
             // Relay client authentication must be checked on every new
             // connection, including after certificate expiry or CA rotation.
             config.session_storage = Arc::new(NoServerSessionStorage {});
-            config.ticketer = Arc::new(DisabledTickets);
+            config.send_tls13_tickets = 0;
+            ensure!(
+                !config.ticketer.enabled(),
+                "relay TLS requires stateless tickets to be disabled"
+            );
         }
         Ok(Self {
             config: Arc::new(config),
@@ -342,6 +328,7 @@ mod tests {
         let key = PrivateKeyDer::from_pem_slice(server.signing_key.serialize_pem().as_bytes())?;
         let identity = ServerIdentity::new(vec![server.cert.der().clone()], key, Some(&ca_path))?;
         assert!(!identity.config.session_storage.can_cache());
+        assert_eq!(identity.config.send_tls13_tickets, 0);
         assert!(!identity.config.ticketer.enabled());
         Ok(())
     }

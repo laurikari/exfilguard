@@ -4,6 +4,8 @@ mod finalized;
 pub(crate) mod policy;
 mod service;
 
+pub(crate) const AUTHORIZATION_SCHEME: &str = "ExfilGuard";
+
 pub(crate) use crate::config::BodyAccess;
 
 pub(crate) use finalized::{

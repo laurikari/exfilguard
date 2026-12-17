@@ -27,7 +27,6 @@ use crate::{
     util::normalize_mapped_ip,
 };
 
-use super::FinalizedRequestV1;
 use super::config::{
     AuthorizationClientCertificateSettings, AuthorizationServiceSettings, AuthorizationSettings,
     PolicyMode, buffered_body_memory_reservation,
@@ -36,8 +35,8 @@ use super::credentials::CredentialPreparerClient;
 use super::policy::{
     DelegatedAuthorization, DynamicPolicy, build_dynamic_credential, make_dynamic_rule,
 };
+use super::{AUTHORIZATION_SCHEME, FinalizedRequestV1};
 
-const AUTHORIZATION_SCHEME: &str = "ExfilGuard";
 const MAX_POLICY_VERSION_SIZE: usize = 128;
 
 pub(crate) struct AuthorizationToken {

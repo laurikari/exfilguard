@@ -15,7 +15,7 @@ use super::{
     hash::{valid_password, valid_username},
 };
 use crate::{
-    authorization::AuthorizationToken,
+    authorization::{AUTHORIZATION_SCHEME, AuthorizationToken},
     policy::{matcher::PolicySnapshot, model::ClientEntry},
     proxy::AppContext,
 };
@@ -348,7 +348,7 @@ impl ConnectionSession {
                 app,
             );
         }
-        if scheme.eq_ignore_ascii_case(b"ExfilGuard") {
+        if scheme.eq_ignore_ascii_case(AUTHORIZATION_SCHEME.as_bytes()) {
             let token = app
                 .authorization
                 .as_ref()
@@ -395,7 +395,7 @@ pub(crate) fn challenges(snapshot: &PolicySnapshot, peer: IpAddr) -> Vec<&'stati
         values.push("Basic realm=\"exfilguard\", charset=\"UTF-8\"");
     }
     if snapshot.resolve_lease_client(peer).is_some() {
-        values.push("ExfilGuard");
+        values.push(AUTHORIZATION_SCHEME);
     }
     values
 }

@@ -4,6 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
 
+// Scheme, separating space and at least one token byte.
+const MIN_TOKEN_HEADER_SIZE: usize = super::AUTHORIZATION_SCHEME.len() + 2;
+
 const fn default_token_header_size() -> usize {
     1024
 }
@@ -151,8 +154,8 @@ impl AuthorizationSettings {
             "authorization.service must define at least one service"
         );
         ensure!(
-            self.max_token_header_size > 0,
-            "authorization.max_token_header_size must be greater than 0"
+            self.max_token_header_size >= MIN_TOKEN_HEADER_SIZE,
+            "authorization.max_token_header_size must be at least {MIN_TOKEN_HEADER_SIZE} bytes"
         );
         ensure!(
             self.policy_cache_capacity > 0,
@@ -345,7 +348,7 @@ mod tests {
 
     #[test]
     fn minimal_service_uses_secure_defaults() {
-        let settings: AuthorizationSettings = toml::from_str(
+        let mut settings: AuthorizationSettings = toml::from_str(
             r#"
 [[service]]
 name = "central"
@@ -390,6 +393,11 @@ key = "/etc/exfilguard/authorization/client.key"
         service.policy_timeout = Some(90);
         service.policy_max_concurrency = Some(0);
         assert!(service.validate().is_err());
+
+        settings.max_token_header_size = 11;
+        assert!(settings.validate().is_err());
+        settings.max_token_header_size = 12;
+        settings.validate().unwrap();
     }
 
     #[test]

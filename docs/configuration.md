@@ -715,7 +715,7 @@ are optional:
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| `max_token_header_size` | 1024 bytes | Largest accepted proxy authorization value |
+| `max_token_header_size` | 1024 bytes | Largest accepted proxy authorization value, at least 12 bytes for the scheme, space and one token byte |
 | `policy_cache_capacity` | 4096 | Cached policy results per service |
 | `max_policy_cache_duration` | 30 seconds | Longest ExfilGuard will reuse a service policy |
 | `negative_cache_duration` | 1 second | How briefly to remember a denied policy lookup |
