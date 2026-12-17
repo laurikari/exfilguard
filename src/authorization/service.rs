@@ -684,9 +684,14 @@ impl AuthorizationService {
                     return;
                 }
                 cache.pending.remove(&key);
-                match &result {
+                // The last waiter may have left while we acquired the lock.
+                // Publish under the lock so new lookups see the cache update.
+                if sender.send(Some(result.clone())).is_err() {
+                    return;
+                }
+                match result {
                     Ok(policy) => {
-                        cache.entries.put(key, CacheEntry::Positive(policy.clone()));
+                        cache.entries.put(key, CacheEntry::Positive(policy));
                     }
                     Err(AuthorizationError::Denied) => {
                         cache.entries.put(
@@ -698,8 +703,6 @@ impl AuthorizationService {
                     }
                     Err(AuthorizationError::Unavailable | AuthorizationError::Timeout) => {}
                 }
-                drop(cache);
-                let _ = sender.send(Some(result));
             });
         }
 
@@ -1613,6 +1616,33 @@ mod tests {
             .unwrap();
 
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn abandoned_result_is_not_cached_while_waiting_to_publish() {
+        for response in [
+            active_response(30, serde_json::json!({})),
+            br#"{"active":false}"#.to_vec(),
+        ] {
+            let backend = MockPolicyClient::new(vec![Ok(response)]);
+            let service = test_service(backend.clone(), Duration::from_secs(30));
+            let peer = "192.0.2.1:1234".parse().unwrap();
+            let token = AuthorizationToken::parse(b"ExfilGuard token", 128).unwrap();
+            let mut lookup = Box::pin(service.resolve_context(&token, peer, None, None));
+            assert!(futures::poll!(lookup.as_mut()).is_pending());
+
+            // On this single-threaded runtime the worker runs from taking the
+            // response to blocking on the cache lock without yielding.
+            let cache = service.cache.lock().await;
+            tokio::task::yield_now().await;
+            assert!(backend.responses.lock().await.is_empty());
+            drop(lookup);
+            drop(cache);
+
+            let cache = service.cache.lock().await;
+            assert!(cache.pending.is_empty());
+            assert!(cache.entries.is_empty());
+        }
     }
 
     #[tokio::test]

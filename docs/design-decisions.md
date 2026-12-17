@@ -453,8 +453,8 @@ query. Both contextual modes suppress URL paths and queries in proxy logs.
 Human approval can take longer than credential preparation. Independent
 deadlines and concurrency pools prevent waiting approvals from occupying the
 slots needed by already authorized downloads. An in-flight lookup is cancelled
-when its last waiter goes away, in every policy mode. A later request starts a
-new lookup rather than reviving abandoned work.
+when its last waiter goes away, in every policy mode. A result becomes eligible
+for caching only if at least one waiter remains when the worker publishes it.
 
 For inspected HTTPS, the token from `CONNECT` also applies to the decrypted
 requests. ExfilGuard checks the current service policy for each one. It denies
