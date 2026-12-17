@@ -1015,8 +1015,8 @@ async fn body_limit_and_credential_failure_deny_before_origin_request() -> Resul
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result<()> {
+async fn h2_credential_fixture() -> Result<(support::ProxyHarness, H2Origin, AuthorizationFixture)>
+{
     let dirs = TestDirs::new()?;
     let interception_ca = Arc::new(CertificateAuthority::load_builtin(&dirs.ca_dir)?);
     let origin = H2Origin::spawn(&interception_ca).await?;
@@ -1061,6 +1061,65 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
         .spawn()
         .await?;
 
+    Ok((harness, origin, services))
+}
+
+#[tokio::test]
+async fn expired_h2_upload_is_denied_without_interrupting_an_active_stream() -> Result<()> {
+    let (harness, origin, services) = h2_credential_fixture().await?;
+    let port = origin.addr.port();
+    let tls = harness
+        .connect_bumped_tls(
+            harness.connect().await?,
+            "localhost",
+            port,
+            ClientProtocols::Http2Only,
+            &format!("Proxy-Authorization: ExfilGuard {EXPIRING_TOKEN}\r\n"),
+        )
+        .await?;
+    let (mut sender, connection) = h2::client::handshake(tls).await?;
+    let task = tokio::spawn(connection);
+
+    // Keep an unrelated response open until we finish sending its request body.
+    let control = http::Request::post(format!("https://localhost:{port}/stream")).body(())?;
+    let (response, mut control_body) = sender.send_request(control, false)?;
+    let response = response.await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let request =
+        http::Request::post(format!("https://localhost:{port}/credential/upload")).body(())?;
+    let (denied, mut upload) = sender.send_request(request, false)?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while services.policy_calls.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    upload.send_data(Bytes::from_static(b"body"), true)?;
+    let denied = denied.await?;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        read_h2_body(denied.into_body()).await?,
+        "authorization expired"
+    );
+    assert_eq!(services.credential_calls.load(Ordering::SeqCst), 0);
+
+    control_body.send_data(Bytes::new(), true)?;
+    assert!(
+        read_h2_body(response.into_body())
+            .await?
+            .contains("path=/stream")
+    );
+    assert_eq!(origin.accepts.load(Ordering::SeqCst), 1);
+    task.abort();
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result<()> {
+    let (harness, origin, services) = h2_credential_fixture().await?;
     let tls = harness
         .connect_bumped_tls(
             TcpStream::connect(harness.addr).await?,
@@ -1297,6 +1356,9 @@ async fn serve_h2_origin_request(
     );
     let response = http::Response::builder().status(StatusCode::OK).body(())?;
     let mut send = respond.send_response(response, false)?;
+    if path == "/stream" {
+        read_h2_body(request.into_body()).await?;
+    }
     send.send_data(Bytes::from(body), true)?;
     Ok(())
 }

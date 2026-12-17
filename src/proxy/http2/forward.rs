@@ -14,7 +14,7 @@ use http::{HeaderMap, HeaderValue, StatusCode};
 use tokio::{sync::Mutex, time::timeout};
 
 use crate::{
-    authorization::FinalizedRequestV1,
+    authorization::{FinalizedRequestV1, ResolvedAuthorizationPolicy},
     proxy::forward_error::{ClientBodyIdleTimeout, RequestTimeout},
     proxy::forward_limits::{BodySizeTracker, HeaderBudget, RequestDeadline, ResponseProgress},
     proxy::headers::{
@@ -91,6 +91,7 @@ async fn open_upstream_stream(
     sender: &Mutex<client::SendRequest<Bytes>>,
     request: http::Request<()>,
     end_of_stream: bool,
+    policy: Option<&ResolvedAuthorizationPolicy>,
     request_deadline: Option<Instant>,
 ) -> Result<(client::ResponseFuture, SendStream<Bytes>, Instant)> {
     with_total_deadline(request_deadline, async {
@@ -98,6 +99,11 @@ async fn open_upstream_stream(
         poll_fn(|cx| sender.poll_ready(cx))
             .await
             .context("upstream HTTP/2 sender not ready")?;
+        // Waiting for stream capacity can outlast the grant. Submission to h2
+        // admits this request, including any buffering inside the sender.
+        if let Some(policy) = policy {
+            policy.check_expiry()?;
+        }
         let upstream_request_instant = Instant::now();
         let (response_fut, send_stream) = sender
             .send_request(request, end_of_stream)
@@ -419,7 +425,7 @@ impl ForwardOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_request_to_upstream(
     checkout: UpstreamCheckout,
-    policy: Option<&crate::authorization::ResolvedAuthorizationPolicy>,
+    policy: Option<&ResolvedAuthorizationPolicy>,
     meta: SanitizedRequest,
     body: &mut Body,
     respond: &mut SendResponse<Bytes>,
@@ -459,12 +465,15 @@ pub(super) async fn forward_request_to_upstream(
         .body(())
         .map_err(|err| anyhow!("failed to build upstream HTTP/2 request: {err}"))?;
 
-    if let Some(policy) = policy {
-        policy.check_expiry()?;
-    }
     let end_of_stream = body.is_end_stream();
-    let (response_fut, mut send_stream, upstream_request_instant) =
-        open_upstream_stream(sender.as_ref(), request, end_of_stream, request_deadline).await?;
+    let (response_fut, mut send_stream, upstream_request_instant) = open_upstream_stream(
+        sender.as_ref(),
+        request,
+        end_of_stream,
+        policy,
+        request_deadline,
+    )
+    .await?;
 
     let mut body_tracker = BodySizeTracker::new(max_request_body_size);
     let request_method = meta.parsed.method.clone();
@@ -581,7 +590,7 @@ pub(super) async fn forward_request_to_upstream(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_finalized_request_to_upstream(
     checkout: UpstreamCheckout,
-    policy: Option<&crate::authorization::ResolvedAuthorizationPolicy>,
+    policy: Option<&ResolvedAuthorizationPolicy>,
     finalized: FinalizedRequestV1,
     respond: &mut SendResponse<Bytes>,
     request_body_timeout: Duration,
@@ -598,13 +607,11 @@ pub(super) async fn forward_finalized_request_to_upstream(
     let client_body_bytes = finalized.client_body_wire_bytes();
     let (request, body) = finalized.into_http2_parts()?;
     let end_of_stream = body.is_none();
-    if let Some(policy) = policy {
-        policy.check_expiry()?;
-    }
     let (response_fut, mut send_stream, upstream_request_instant) = open_upstream_stream(
         checkout.sender.as_ref(),
         request,
         end_of_stream,
+        policy,
         request_deadline,
     )
     .await?;
@@ -775,7 +782,11 @@ mod tests {
         time::timeout,
     };
 
-    use crate::proxy::forward_error::RequestTimeout;
+    use crate::{
+        authorization::{ResolvedAuthorizationPolicy, policy::make_dynamic_rule},
+        config::{MethodMatch, RuleAction},
+        proxy::forward_error::{AuthorizationExpired, RequestTimeout},
+    };
 
     use super::open_upstream_stream;
 
@@ -832,7 +843,7 @@ mod tests {
         .expect("server concurrency setting was not received");
 
         let (first_response, _first_body, _) =
-            open_upstream_stream(sender.as_ref(), request("/one"), true, None)
+            open_upstream_stream(sender.as_ref(), request("/one"), true, None, None)
                 .await
                 .unwrap();
         let (first_path, first_respond) = timeout(Duration::from_secs(1), accepted_rx.recv())
@@ -844,7 +855,7 @@ mod tests {
         // h2 permits the authoritative handle to hold one pending-open stream. Keeping that
         // state on the shared handle is what makes the following request wait for readiness.
         let (second_response, _second_body, _) =
-            open_upstream_stream(sender.as_ref(), request("/two"), true, None)
+            open_upstream_stream(sender.as_ref(), request("/two"), true, None, None)
                 .await
                 .unwrap();
         assert!(accepted_rx.try_recv().is_err());
@@ -854,6 +865,7 @@ mod tests {
             sender.as_ref(),
             request("/three"),
             true,
+            None,
             Some(third_deadline),
         );
         tokio::pin!(third);
@@ -867,7 +879,28 @@ mod tests {
         };
         assert!(error.downcast_ref::<RequestTimeout>().is_some());
 
+        // A request without a total timeout can wait here past grant expiry.
+        tokio::time::pause();
+        let policy = ResolvedAuthorizationPolicy::from_test_rules(vec![make_dynamic_rule(
+            0,
+            RuleAction::Allow,
+            MethodMatch::Any,
+            None,
+            None,
+        )]);
+        let waiting = open_upstream_stream(
+            sender.as_ref(),
+            request("/expired"),
+            true,
+            Some(&policy),
+            None,
+        );
+        tokio::pin!(waiting);
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(61)).await;
         send_empty_response(first_respond);
+        let result = timeout(Duration::from_secs(1), waiting).await.unwrap();
+        assert!(matches!(result, Err(error) if error.is::<AuthorizationExpired>()));
         timeout(Duration::from_secs(1), first_response)
             .await
             .unwrap()
@@ -885,7 +918,7 @@ mod tests {
             .unwrap();
 
         let (fourth_response, _fourth_body, _) =
-            open_upstream_stream(sender.as_ref(), request("/four"), true, None)
+            open_upstream_stream(sender.as_ref(), request("/four"), true, None, None)
                 .await
                 .unwrap();
         let (fourth_path, fourth_respond) = timeout(Duration::from_secs(1), accepted_rx.recv())

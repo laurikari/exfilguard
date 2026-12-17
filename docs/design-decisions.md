@@ -486,8 +486,15 @@ the header positions approved by the client configuration. A unique ID and a
 hash of the request tie the reply to that request. ExfilGuard sends nothing to
 the API until this succeeds. A body may be buffered and dechunked only when
 allowed; trailers and `Expect: 100-continue` are rejected.
-The delegated grant must still be valid before a new credential operation or
-origin request starts. A response already in progress may finish after expiry.
+
+Cache expiry limits reuse across requests. Grant expiry limits admission of
+new operations. ExfilGuard checks the grant before credential preparation and
+again when submitting the request to the upstream HTTP transport. For HTTP/2
+this check follows the wait for sender readiness. The transport may buffer
+an accepted request before sending it on the wire. Bounded CONNECT setup and
+admitted HTTP transfers may finish under their normal timeouts. WebSocket
+sessions close at grant expiry.
+
 Service supplied policy versions are stored and logged only as SHA-256 digests;
 this keeps a mistakenly reflected lease out of logs while preserving a stable
 correlation value. Error logs omit Host values until request parsing has

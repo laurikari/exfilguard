@@ -568,21 +568,6 @@ enum AllowedRequestResult {
 }
 
 impl Http2RequestHandler {
-    fn should_disconnect_on_forward_error(kind: &ForwardErrorKind<'_>) -> bool {
-        !matches!(
-            kind,
-            ForwardErrorKind::Http2StreamReset
-                | ForwardErrorKind::InvalidRequestBody(_)
-                | ForwardErrorKind::BodyTooLarge(_)
-                | ForwardErrorKind::CredentialPreparationFailed
-                | ForwardErrorKind::CredentialRequestRejected(_)
-                | ForwardErrorKind::PrivateAddress(_)
-                | ForwardErrorKind::RequestTimeout
-                | ForwardErrorKind::ClientBodyIdleTimeout
-                | ForwardErrorKind::MisdirectedRequest(_)
-        )
-    }
-
     async fn forward_request(
         &mut self,
         decision: &AllowDecision,
@@ -724,47 +709,39 @@ impl Http2RequestHandler {
         err: anyhow::Error,
     ) -> Result<()> {
         let kind = report_forward_error(&log, &err);
-        let should_disconnect = Self::should_disconnect_on_forward_error(&kind);
         let error_detail = err.to_string();
-
-        if matches!(
-            kind,
-            ForwardErrorKind::ResponseAlreadyStarted(_) | ForwardErrorKind::Http2StreamReset
-        ) {
-            // Dropping the affected H2 stream resets it. Other multiplexed streams and the
-            // shared upstream session remain usable.
-            self.log_disconnect_forward_error(decision, log, &kind, &error_detail);
-            Ok(())
-        } else if should_disconnect {
-            {
-                let mut upstream = self.upstream.lock().await;
-                upstream.terminate_session().await;
+        match &kind {
+            ForwardErrorKind::ResponseAlreadyStarted(_) | ForwardErrorKind::Http2StreamReset => {
+                // Dropping this stream resets it without disturbing its peers.
             }
-            self.log_disconnect_forward_error(decision, log, &kind, &error_detail);
-            Ok(())
-        } else {
-            let spec = policy_response::forward_error_spec(&kind);
-            self.ctx
-                .respond_forward_error(spec, log, decision, &error_detail)
-                .await
+            ForwardErrorKind::UpstreamClosed | ForwardErrorKind::Other => {
+                self.upstream.lock().await.terminate_session().await;
+            }
+            ForwardErrorKind::InvalidRequestBody(_)
+            | ForwardErrorKind::BodyTooLarge(_)
+            | ForwardErrorKind::AuthorizationExpired
+            | ForwardErrorKind::CredentialPreparationFailed
+            | ForwardErrorKind::CredentialRequestRejected(_)
+            | ForwardErrorKind::PrivateAddress(_)
+            | ForwardErrorKind::RequestTimeout
+            | ForwardErrorKind::ClientBodyIdleTimeout
+            | ForwardErrorKind::MisdirectedRequest(_) => {
+                let spec = policy_response::forward_error_spec(&kind);
+                return self
+                    .ctx
+                    .respond_forward_error(spec, log, decision, &error_detail)
+                    .await;
+            }
         }
-    }
-
-    fn log_disconnect_forward_error(
-        &mut self,
-        decision: &AllowDecision,
-        log: RequestLogContext<'_>,
-        kind: &ForwardErrorKind<'_>,
-        error_detail: &str,
-    ) {
         policy_response::forward_disconnect_log_builder(
             log.access_log_builder(),
             decision,
-            kind,
-            error_detail,
+            &kind,
+            &error_detail,
             &self.ctx.log_tracker,
         )
         .log();
+        Ok(())
     }
 }
 
