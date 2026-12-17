@@ -116,23 +116,23 @@ pub fn parse_uri_request(
     build_parsed_request(method, scheme, authority.to_string(), host, port, path)
 }
 
-/// Return a path with query parameters removed for logging purposes.
-pub fn redacted_path(path: &str) -> String {
-    path.split('?').next().unwrap_or("/").to_string()
+#[derive(Clone, Copy)]
+pub enum TargetLog {
+    Hidden,
+    Path,
+    WithQuery,
 }
 
-/// Return a request target suitable for logs under the configured query policy.
-///
-/// This is intentionally lexical so malformed targets are redacted before parsing.
-pub fn request_target_for_log(target: &str, log_queries: bool) -> String {
-    if log_queries {
-        target.to_string()
-    } else {
-        let redacted = redacted_path(target);
-        if redacted.is_empty() {
-            "/".to_string()
-        } else {
-            redacted
+impl TargetLog {
+    // Redact lexically so malformed targets are protected before parsing too.
+    pub fn render(self, target: &str) -> String {
+        match self {
+            Self::Hidden => String::new(),
+            Self::Path => match target.split('?').next() {
+                Some(path) if !path.is_empty() => path.to_owned(),
+                _ => "/".to_owned(),
+            },
+            Self::WithQuery => target.to_owned(),
         }
     }
 }
@@ -443,8 +443,8 @@ mod tests {
         ];
 
         for (target, expected) in cases {
-            assert_eq!(request_target_for_log(target, false), expected);
-            assert_eq!(request_target_for_log(target, true), target);
+            assert_eq!(TargetLog::Path.render(target), expected);
+            assert_eq!(TargetLog::WithQuery.render(target), target);
         }
     }
 

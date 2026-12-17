@@ -160,13 +160,15 @@ where
             Ok(response) => response,
             Err(err) => {
                 connection.shutdown(timeouts.response_io).await;
-                if should_retry_reused_connection(
-                    reused_existing,
-                    &request.method,
-                    req.body_plan,
-                    req.response_progress,
-                    &err,
-                ) {
+                if (authorization.is_none() || matches!(request.method, Method::GET | Method::HEAD))
+                    && should_retry_reused_connection(
+                        reused_existing,
+                        &request.method,
+                        req.body_plan,
+                        req.response_progress,
+                        &err,
+                    )
+                {
                     debug!(%upstream_addr, error = %err, "retrying request on a fresh upstream connection after stale keep-alive reuse");
                     continue;
                 }

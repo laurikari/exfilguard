@@ -49,6 +49,7 @@ pub struct AuthorizationFixture {
     client_key_path: std::path::PathBuf,
     signing_issuer: Option<Issuer<'static, KeyPair>>,
     pub policy_calls: Arc<AtomicUsize>,
+    pub policy_requests: Arc<Mutex<Vec<Value>>>,
     pub credential_calls: Arc<AtomicUsize>,
     pub credential_requests: Arc<Mutex<Vec<Value>>>,
     task: JoinHandle<()>,
@@ -101,6 +102,8 @@ impl AuthorizationFixture {
         let policy_calls = Arc::new(AtomicUsize::new(0));
         let credential_calls = Arc::new(AtomicUsize::new(0));
         let credential_requests = Arc::new(Mutex::new(Vec::new()));
+        let policy_requests = Arc::new(Mutex::new(Vec::new()));
+        let captured_policies = policy_requests.clone();
         let policy_counter = policy_calls.clone();
         let credential_counter = credential_calls.clone();
         let captured_requests = credential_requests.clone();
@@ -111,6 +114,7 @@ impl AuthorizationFixture {
                 };
                 let acceptor = TlsAcceptor::from(server_config.clone());
                 let rules = rules.clone();
+                let captured_policies = captured_policies.clone();
                 let policy_counter = policy_counter.clone();
                 let credential_counter = credential_counter.clone();
                 let captured_requests = captured_requests.clone();
@@ -120,6 +124,7 @@ impl AuthorizationFixture {
                         acceptor,
                         rules,
                         policy_counter,
+                        captured_policies,
                         credential_counter,
                         captured_requests,
                     )
@@ -138,6 +143,7 @@ impl AuthorizationFixture {
             client_key_path,
             signing_issuer: Some(signing_issuer),
             policy_calls,
+            policy_requests,
             credential_calls,
             credential_requests,
             task,
@@ -149,6 +155,10 @@ impl AuthorizationFixture {
             services: vec![AuthorizationServiceSettings {
                 name: AUTHORIZATION_SERVICE.to_string(),
                 audience: AUDIENCE.to_string(),
+                policy_mode: Default::default(),
+                policy_include_query: false,
+                policy_timeout: None,
+                policy_max_concurrency: None,
                 policy_url: format!("https://localhost:{}/policy", self.addr.port()),
                 credential_url: format!("https://localhost:{}/credential", self.addr.port()),
                 server_ca_cert: self.ca_path.clone(),
@@ -297,6 +307,7 @@ async fn serve_authorization_request(
     acceptor: TlsAcceptor,
     rules: Value,
     policy_calls: Arc<AtomicUsize>,
+    policy_requests: Arc<Mutex<Vec<Value>>>,
     credential_calls: Arc<AtomicUsize>,
     credential_requests: Arc<Mutex<Vec<Value>>>,
 ) -> Result<()> {
@@ -306,7 +317,14 @@ async fn serve_authorization_request(
     let now = unix_now();
     let (status, response) = match path.as_str() {
         "/policy" => {
+            policy_requests.lock().unwrap().push(request.clone());
             policy_calls.fetch_add(1, Ordering::SeqCst);
+            let context = &request["context"];
+            if context["path"] == "/pending" {
+                // Hold the policy request until the proxy cancels it.
+                let _ = tls.read_u8().await;
+                return Ok(());
+            }
             if request.get("authorization_token").and_then(Value::as_str) == Some(REFLECTED_TOKEN) {
                 (
                     StatusCode::OK,
@@ -319,8 +337,12 @@ async fn serve_authorization_request(
                         "rules": [{"action": REFLECTED_TOKEN}]
                     }),
                 )
-            } else if request.get("authorization_token").and_then(Value::as_str)
-                != Some(AUTHORIZATION_TOKEN)
+            } else if context["host"] == "b.example"
+                || context["path"] == "/deny-inner"
+                || !matches!(
+                    request["authorization_token"].as_str(),
+                    Some(AUTHORIZATION_TOKEN | "second-lease")
+                )
                 || request.get("audience").and_then(Value::as_str) != Some(AUDIENCE)
             {
                 (StatusCode::OK, json!({"active": false}))

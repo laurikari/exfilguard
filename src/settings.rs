@@ -12,6 +12,7 @@ use serde::de::{self, Deserializer, Visitor};
 
 pub use crate::authorization::config::{
     AuthorizationClientCertificateSettings, AuthorizationServiceSettings, AuthorizationSettings,
+    PolicyMode,
 };
 
 use crate::cli::{Cli, LogFormat};

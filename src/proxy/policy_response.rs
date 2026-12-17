@@ -290,7 +290,7 @@ mod tests {
 
     fn sample_log(parsed: &ParsedRequest) -> RequestLogContext<'_> {
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
-        RequestLogContext::new(peer, parsed, false)
+        RequestLogContext::new(peer, parsed, crate::proxy::request::TargetLog::Path)
     }
 
     #[test]

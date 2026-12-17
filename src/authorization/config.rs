@@ -92,12 +92,27 @@ pub struct AuthorizationSettings {
     pub max_buffered_body_capacity: usize,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyMode {
+    #[default]
+    Token,
+    Destination,
+    Request,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthorizationServiceSettings {
     pub name: String,
     pub audience: String,
     pub policy_url: String,
+    #[serde(default)]
+    pub policy_mode: PolicyMode,
+    #[serde(default)]
+    pub policy_include_query: bool,
+    pub policy_timeout: Option<u64>,
+    pub policy_max_concurrency: Option<usize>,
     pub credential_url: String,
     pub server_ca_cert: PathBuf,
     pub client_certificate: AuthorizationClientCertificateSettings,
@@ -262,6 +277,19 @@ impl AuthorizationServiceSettings {
             self.max_concurrency > 0 && self.max_concurrency <= tokio::sync::Semaphore::MAX_PERMITS,
             "{field}.max_concurrency must be within the runtime semaphore limit"
         );
+        ensure!(
+            !self.policy_include_query || self.policy_mode == PolicyMode::Request,
+            "{field}.policy_include_query requires policy_mode = \"request\""
+        );
+        ensure!(
+            self.policy_timeout != Some(0),
+            "{field}.policy_timeout must be greater than 0"
+        );
+        ensure!(
+            self.policy_max_concurrency
+                .is_none_or(|limit| (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&limit)),
+            "{field}.policy_max_concurrency must be within the runtime semaphore limit"
+        );
         match &self.client_certificate {
             AuthorizationClientCertificateSettings::Files { cert, key } => {
                 if cert == key {
@@ -348,6 +376,20 @@ key = "/etc/exfilguard/authorization/client.key"
         assert_eq!(settings.services.len(), 1);
         assert_eq!(settings.services[0].timeout, 5);
         assert_eq!(settings.services[0].max_concurrency, 32);
+        let mut service = settings.services[0].clone();
+        assert_eq!(service.policy_mode, super::PolicyMode::Token);
+        assert!(!service.policy_include_query);
+        service.policy_include_query = true;
+        assert!(service.validate().is_err());
+        service.policy_mode = super::PolicyMode::Destination;
+        assert!(service.validate().is_err());
+        service.policy_mode = super::PolicyMode::Request;
+        service.validate().unwrap();
+        service.policy_timeout = Some(0);
+        assert!(service.validate().is_err());
+        service.policy_timeout = Some(90);
+        service.policy_max_concurrency = Some(0);
+        assert!(service.validate().is_err());
     }
 
     #[test]

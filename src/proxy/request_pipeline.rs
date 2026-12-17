@@ -6,7 +6,17 @@ use async_trait::async_trait;
 use crate::authorization::{AuthorizationServices, AuthorizationToken};
 use crate::policy::matcher::PolicySnapshot;
 use crate::proxy::policy_eval::{self, PolicyLogConfig, PolicyOutcome};
-use crate::proxy::request::ParsedRequest;
+use crate::proxy::request::{ParsedRequest, TargetLog};
+
+/// Observe EOF without consuming a request body or pipelined bytes.
+pub(crate) async fn wait_for_http1_disconnect(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) {
+    use tokio::io::AsyncBufReadExt;
+    if let Ok(bytes) = reader.fill_buf().await
+        && !bytes.is_empty()
+    {
+        std::future::pending::<()>().await;
+    }
+}
 
 /// The core abstraction for request processing.
 ///
@@ -17,6 +27,8 @@ use crate::proxy::request::ParsedRequest;
 #[async_trait]
 pub(crate) trait RequestHandler<'req> {
     type Output;
+
+    async fn wait_for_disconnect(&mut self);
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output>;
 
@@ -70,7 +82,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
         Option<&std::sync::Arc<AuthorizationToken>>,
     )>,
     request_deadline: Option<std::time::Instant>,
-    log_queries: bool,
+    target_log: TargetLog,
     log_config: PolicyLogConfig,
     handler: &mut H,
 ) -> Result<H::Output> {
@@ -79,7 +91,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
         .and_then(|client| client.authorization_service.as_ref());
     let policy_outcome = if let Some(service_name) = authorization_service {
         let Some((authorization, authorization_token)) = authorization else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
             tracing::error!(
                 peer = %peer,
                 request_id = log.request_id(),
@@ -89,7 +101,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
             return handler.on_auth_deny(log).await;
         };
         let Some(token) = authorization_token else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
             tracing::warn!(
                 peer = %peer,
                 request_id = log.request_id(),
@@ -98,7 +110,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
             return handler.on_auth_deny(log).await;
         };
         let Some(service) = authorization.service(service_name) else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
             tracing::error!(
                 peer = %peer,
                 request_id = log.request_id(),
@@ -107,10 +119,18 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
             );
             return handler.on_auth_deny(log).await;
         };
-        let authorization_policy = match service.resolve(token, peer, request_deadline).await {
+        let lookup = service.resolve(token, peer, parsed, request_deadline);
+        let result = tokio::select! {
+            biased;
+            _ = handler.wait_for_disconnect(), if service.contextual() => {
+                anyhow::bail!("downstream disconnected during authorization");
+            }
+            result = lookup => result,
+        };
+        let authorization_policy = match result {
             Ok(policy) => policy,
             Err(crate::authorization::AuthorizationError::Timeout) => {
-                let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+                let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
                 tracing::warn!(
                     peer = %peer,
                     request_id = log.request_id(),
@@ -120,7 +140,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
                 return handler.on_request_timeout(log).await;
             }
             Err(crate::authorization::AuthorizationError::Denied) => {
-                let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+                let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
                 tracing::warn!(
                     peer = %peer,
                     request_id = log.request_id(),
@@ -130,7 +150,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
                 return handler.on_auth_deny(log).await;
             }
             Err(crate::authorization::AuthorizationError::Unavailable) => {
-                let log = policy_eval::RequestLogContext::new(peer, parsed, log_queries);
+                let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
                 tracing::warn!(
                     peer = %peer,
                     request_id = log.request_id(),
@@ -146,11 +166,11 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
             snapshot,
             (token.clone(), authorization_policy),
             service.name().clone(),
-            log_queries,
+            target_log,
             log_config,
         )
     } else {
-        policy_eval::evaluate_request(peer, parsed, snapshot, log_queries, log_config)
+        policy_eval::evaluate_request(peer, parsed, snapshot, target_log, log_config)
     };
     let anonymous = snapshot
         .request_client(peer.ip(), parsed.client_name.as_deref())

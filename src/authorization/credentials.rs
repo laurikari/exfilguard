@@ -1,6 +1,5 @@
 use std::io::Write;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
@@ -19,7 +18,7 @@ use super::service::{AuthorizationHttpClient, read_bounded_response};
 pub(super) struct CredentialPreparerClient {
     client: AuthorizationHttpClient,
     url: reqwest::Url,
-    concurrency: Arc<Semaphore>,
+    concurrency: Semaphore,
     max_response_size: usize,
     timeout: Duration,
 }
@@ -28,13 +27,12 @@ impl CredentialPreparerClient {
     pub(super) fn new(
         settings: &AuthorizationServiceSettings,
         client: AuthorizationHttpClient,
-        concurrency: Arc<Semaphore>,
         max_response_size: usize,
     ) -> Result<Self> {
         Ok(Self {
             client,
             url: reqwest::Url::parse(&settings.credential_url)?,
-            concurrency,
+            concurrency: Semaphore::new(settings.max_concurrency),
             max_response_size,
             timeout: Duration::from_secs(settings.timeout),
         })

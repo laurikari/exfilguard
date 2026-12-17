@@ -13,7 +13,7 @@ use crate::{
         matcher::{EvaluationResult, PolicySnapshot},
         model::CompiledCacheConfig,
     },
-    proxy::request::{ParsedRequest, request_target_for_log, scheme_name},
+    proxy::request::{ParsedRequest, TargetLog, scheme_name},
 };
 
 #[derive(Clone, Copy)]
@@ -85,8 +85,8 @@ pub struct RequestLogContext<'a> {
 }
 
 impl<'a> RequestLogContext<'a> {
-    pub fn new(peer: SocketAddr, parsed: &'a ParsedRequest, log_queries: bool) -> Self {
-        let logged_path = request_target_for_log(&parsed.path, log_queries);
+    pub fn new(peer: SocketAddr, parsed: &'a ParsedRequest, target_log: TargetLog) -> Self {
+        let logged_path = target_log.render(&parsed.path);
         Self {
             peer,
             parsed,
@@ -150,10 +150,10 @@ pub fn evaluate_request<'a>(
     peer: SocketAddr,
     parsed: &'a ParsedRequest,
     snapshot: &PolicySnapshot,
-    log_queries: bool,
+    target_log: TargetLog,
     log_config: PolicyLogConfig,
 ) -> PolicyOutcome<'a> {
-    let log_ctx = RequestLogContext::new(peer, parsed, log_queries);
+    let log_ctx = RequestLogContext::new(peer, parsed, target_log);
     let policy_request = parsed.as_policy_request();
 
     match snapshot.evaluate_request(peer.ip(), parsed.client_name.as_deref(), &policy_request) {
@@ -211,11 +211,11 @@ pub(crate) fn evaluate_delegated_request<'a>(
     snapshot: &PolicySnapshot,
     authorization: (Arc<AuthorizationToken>, Arc<ResolvedAuthorizationPolicy>),
     authorization_service: Arc<str>,
-    log_queries: bool,
+    target_log: TargetLog,
     log_config: PolicyLogConfig,
 ) -> PolicyOutcome<'a> {
     let (token, authorization_policy) = authorization;
-    let log_ctx = RequestLogContext::new(peer, parsed, log_queries);
+    let log_ctx = RequestLogContext::new(peer, parsed, target_log);
     let policy_request = parsed.as_policy_request();
     let Some(client) = snapshot.request_client(peer.ip(), parsed.client_name.as_deref()) else {
         log_policy_default(
@@ -730,7 +730,13 @@ mod tests {
             client_name: None,
         };
         let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let outcome = evaluate_request(peer, &parsed, &snapshot, false, PolicyLogConfig::http1());
+        let outcome = evaluate_request(
+            peer,
+            &parsed,
+            &snapshot,
+            TargetLog::Path,
+            PolicyLogConfig::http1(),
+        );
         match outcome {
             PolicyOutcome::Allow(_) => {}
             _ => panic!("expected allow decision"),
@@ -752,7 +758,13 @@ mod tests {
             client_name: None,
         };
         let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
-        let outcome = evaluate_request(peer, &parsed, &snapshot, false, PolicyLogConfig::http1());
+        let outcome = evaluate_request(
+            peer,
+            &parsed,
+            &snapshot,
+            TargetLog::Path,
+            PolicyLogConfig::http1(),
+        );
         match outcome {
             PolicyOutcome::Allow(_) => {}
             _ => panic!("expected allow decision"),
@@ -794,7 +806,7 @@ mod tests {
                 &snapshot,
                 (token.clone(), dynamic_post),
                 Arc::from("test"),
-                false,
+                TargetLog::Path,
                 PolicyLogConfig::http1(),
             ),
             PolicyOutcome::DefaultDeny(_)
@@ -821,7 +833,7 @@ mod tests {
                 &snapshot,
                 (token, dynamic_other_path),
                 Arc::from("test"),
-                false,
+                TargetLog::Path,
                 PolicyLogConfig::http1(),
             ),
             PolicyOutcome::DefaultDeny(_)
@@ -860,7 +872,7 @@ mod tests {
                 &snapshot,
                 (token, dynamic),
                 Arc::from("test"),
-                false,
+                TargetLog::Path,
                 PolicyLogConfig::connect_tunnel(),
             ),
             PolicyOutcome::DefaultDeny(_)
@@ -900,7 +912,7 @@ mod tests {
                 &snapshot,
                 (token, dynamic),
                 Arc::from("test"),
-                false,
+                TargetLog::Path,
                 PolicyLogConfig::connect_tunnel(),
             ),
             PolicyOutcome::TlsBumpPreflight(_)

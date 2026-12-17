@@ -2,7 +2,7 @@ use std::{net::SocketAddr, time::Instant};
 
 use anyhow::Result;
 use http::{Method, StatusCode};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tracing::warn;
 
 use crate::{
@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use super::{session::ConnectSession, target::parse_connect_target};
 
 pub(crate) struct ConnectRequest<S> {
-    pub stream: S,
+    pub stream: BufReader<S>,
     pub peer: SocketAddr,
     pub target: String,
     pub request_bytes: usize,
@@ -92,7 +92,7 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
             .as_deref()
             .map(|services| (services, authorization_token.as_ref())),
         None,
-        app.settings.log_queries,
+        client_session.target_log(app),
         PolicyLogConfig::connect_tunnel(),
         &mut ConnectRequestHandler {
             session: &session,
@@ -106,6 +106,9 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
     .await?;
     // The transport can outlive many policy generations.
     drop(snapshot);
+    // Keep pipelined TLS bytes while releasing the HTTP reader's allocation.
+    let prefix = stream.buffer().to_vec();
+    let stream = crate::io_util::PrefixedIo::new(stream.into_inner(), prefix);
     match action {
         ConnectAction::Tunnel(outcome) => {
             session
@@ -129,7 +132,7 @@ enum ConnectAction<'req> {
 
 struct ConnectRequestHandler<'a, S> {
     session: &'a ConnectSession,
-    stream: &'a mut S,
+    stream: &'a mut BufReader<S>,
     app: &'a AppContext,
     peer: SocketAddr,
     snapshot: &'a PolicySnapshot,
@@ -141,6 +144,10 @@ impl<'req, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler<'r
     for ConnectRequestHandler<'_, S>
 {
     type Output = ConnectAction<'req>;
+
+    async fn wait_for_disconnect(&mut self) {
+        request_pipeline::wait_for_http1_disconnect(self.stream).await;
+    }
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {
         Ok(ConnectAction::Tunnel(outcome))

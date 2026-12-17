@@ -144,6 +144,7 @@ pub struct ProxyHarnessBuilder {
     settings_override: Option<Box<dyn FnOnce(&mut Settings) + Send>>,
     allow_private_test_upstreams: bool,
     tls_proxy: bool,
+    resolver: Option<Arc<dyn proxy::UpstreamResolver>>,
 }
 
 impl ProxyHarnessBuilder {
@@ -161,6 +162,7 @@ impl ProxyHarnessBuilder {
             settings_override: None,
             allow_private_test_upstreams: true,
             tls_proxy: false,
+            resolver: None,
         }
     }
 
@@ -189,6 +191,11 @@ impl ProxyHarnessBuilder {
 
     pub fn with_private_test_upstreams(mut self, allow: bool) -> Self {
         self.allow_private_test_upstreams = allow;
+        self
+    }
+
+    pub fn with_resolver(mut self, resolver: Arc<dyn proxy::UpstreamResolver>) -> Self {
+        self.resolver = Some(resolver);
         self
     }
 
@@ -267,7 +274,9 @@ impl ProxyHarnessBuilder {
             proxy_client_h2_config,
         ));
         let app = AppContext::new(settings.clone(), policy_store, tls, cache.clone()).await?;
-        let app = if self.allow_private_test_upstreams {
+        let app = if let Some(resolver) = self.resolver {
+            app.with_upstream_resolver(resolver)
+        } else if self.allow_private_test_upstreams {
             app.with_permissive_test_upstream_resolver()
         } else {
             app

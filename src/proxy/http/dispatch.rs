@@ -12,7 +12,7 @@ use crate::proxy::relay::{RelayIdleTimeout, relay_counted};
 
 use crate::proxy::AppContext;
 use crate::proxy::connect::{ConnectRequest, InspectedConnection};
-use crate::proxy::request::{request_target_for_log, scheme_name};
+use crate::proxy::request::scheme_name;
 
 use super::codec::{Http1RequestHead, read_http1_request_head};
 use super::pipeline::{RequestContext, handle_non_connect, respond_with_access_log};
@@ -26,7 +26,7 @@ pub(super) enum HttpConnection {
 
 pub(super) enum LoopOutcome<S> {
     Completed,
-    Connect(ConnectRequest<PrefixedIo<S>>),
+    Connect(ConnectRequest<S>),
 }
 
 pub(super) async fn serve_http_loop<S>(
@@ -175,7 +175,7 @@ where
                     .method(method.as_str())
                     .scheme(scheme_name(scheme))
                     .host(headers.host().unwrap_or(""))
-                    .path(request_target_for_log(&target, app.settings.log_queries))
+                    .path(client_session.target_log(app).render(&target))
                     .apply_flow_context(flow_context, method.as_str())
                     .decision("ERROR")
                     .error_reason("upgrade_unsupported");
@@ -210,10 +210,8 @@ where
             upstream_pool
                 .shutdown_all(app.settings.response_body_idle_timeout())
                 .await;
-            // Preserve pipelined bytes without retaining the HTTP reader's buffer for the tunnel.
-            let prefix = reader.buffer().to_vec();
             return Ok(LoopOutcome::Connect(ConnectRequest {
-                stream: PrefixedIo::new(reader.into_inner(), prefix),
+                stream: reader,
                 peer,
                 target,
                 request_bytes,

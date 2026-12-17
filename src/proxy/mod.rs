@@ -20,9 +20,9 @@ use anyhow::Result;
 use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-pub(crate) use self::resolver::{
-    UpstreamResolver, configured_upstream_resolver, permissive_test_upstream_resolver,
-};
+#[doc(hidden)]
+pub use self::resolver::{FilteredAddresses, UpstreamResolver};
+pub(crate) use self::resolver::{configured_upstream_resolver, permissive_test_upstream_resolver};
 use crate::authorization::AuthorizationServices;
 use crate::{policy::matcher::PolicySnapshot, settings::Settings, tls::issuer::TlsIssuer};
 use rustls::client::ClientConfig;
@@ -122,10 +122,8 @@ impl AppContext {
         }
     }
 
-    pub(crate) fn with_upstream_resolver(
-        mut self,
-        upstream_resolver: Arc<dyn UpstreamResolver>,
-    ) -> Self {
+    #[doc(hidden)]
+    pub fn with_upstream_resolver(mut self, upstream_resolver: Arc<dyn UpstreamResolver>) -> Self {
         self.upstream_resolver = upstream_resolver;
         self
     }

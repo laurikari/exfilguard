@@ -124,6 +124,27 @@ impl ConnectionSession {
             .map(|binding| binding.name.clone())
     }
 
+    pub(crate) fn target_log(&self, app: &AppContext) -> crate::proxy::request::TargetLog {
+        use crate::proxy::request::TargetLog;
+        if let Some(Binding {
+            credentials: Credentials::Lease { service, .. },
+            ..
+        }) = self.binding.lock().as_ref()
+            && app
+                .authorization
+                .as_ref()
+                .and_then(|services| services.service(service))
+                .is_none_or(|service| service.contextual())
+        {
+            return TargetLog::Hidden;
+        }
+        if app.settings.log_queries {
+            TargetLog::WithQuery
+        } else {
+            TargetLog::Path
+        }
+    }
+
     pub(crate) fn authorization_token(&self) -> Option<Arc<AuthorizationToken>> {
         self.binding
             .lock()

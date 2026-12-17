@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use exfilguard::config::BodyAccess;
-use exfilguard::settings::{AuthorizationClientCertificateSettings, ProxyProtocolMode};
+use exfilguard::settings::{AuthorizationClientCertificateSettings, PolicyMode, ProxyProtocolMode};
 use exfilguard::tls::ca::CertificateAuthority;
 use futures::future::poll_fn;
 use h2::server::SendResponse;
@@ -1041,6 +1041,7 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
         interception_ca.root_certificate_der().to_vec(),
     ))?;
     let mut authorization = services.settings();
+    authorization.services[0].policy_mode = PolicyMode::Request;
     authorization.max_buffered_body_size = EARLY_H2_BODY_SIZE;
     authorization.max_buffered_body_capacity = 1024 * 1024;
     let harness = ProxyHarnessBuilder::with_dirs(dirs, &clients, &policies)
@@ -1063,6 +1064,28 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
         let _ = connection.await;
     });
 
+    let denied = http::Request::get(format!(
+        "https://localhost:{}/deny-inner",
+        origin.addr.port()
+    ))
+    .body(())?;
+    let (response, _) = sender.send_request(denied, true)?;
+    assert_eq!(
+        response.await?.status(),
+        StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    );
+    {
+        let calls = services.policy_requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0]["context"],
+            json!({"kind":"connect", "host":"localhost", "port": origin.addr.port()})
+        );
+        assert_eq!(
+            calls[1]["context"],
+            json!({"kind":"http", "host":"localhost", "port": origin.addr.port(), "scheme":"https", "method":"GET", "path":"/deny-inner"})
+        );
+    }
     let credential_uri: Uri = format!(
         "https://localhost:{}/credential/success",
         origin.addr.port()
@@ -1199,7 +1222,7 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
         plain_body
     );
 
-    assert_eq!(services.policy_calls.load(Ordering::SeqCst), 1);
+    assert!(services.policy_calls.load(Ordering::SeqCst) >= 7);
     assert_eq!(services.credential_calls.load(Ordering::SeqCst), 3);
     {
         let requests = services.credential_requests.lock().unwrap();
@@ -1432,6 +1455,260 @@ async fn h2_rejects_changed_malformed_and_duplicate_proxy_tokens() -> Result<()>
     assert_eq!(services.credential_calls.load(Ordering::SeqCst), 2);
     connection_task.abort();
     let _ = connection_task.await;
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecordingResolver(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl exfilguard::proxy::UpstreamResolver for RecordingResolver {
+    async fn resolve_filtered(
+        &self,
+        host: &str,
+        port: u16,
+        _: Duration,
+        _: &'static str,
+    ) -> Result<exfilguard::proxy::FilteredAddresses> {
+        self.0.lock().unwrap().push(host.to_owned());
+        Ok(exfilguard::proxy::FilteredAddresses {
+            allowed: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))],
+            filtered_private: 0,
+        })
+    }
+}
+
+fn delegated_config(url: &str) -> (String, String) {
+    let (clients, policies) = TestConfigBuilder::new()
+        .default_client(&["local"])
+        .policy(PolicySpec::new("local").rule(RuleSpec::allow(&["GET"], url)))
+        .render();
+    (
+        format!("{clients}\nauthorization_service = \"{AUTHORIZATION_SERVICE}\"\n"),
+        policies,
+    )
+}
+
+fn proxy_get(authority: &str, path: &str, token: Option<&str>) -> String {
+    let header = token
+        .map(|token| format!("Proxy-Authorization: ExfilGuard {token}\r\n"))
+        .unwrap_or_default();
+    format!("GET http://{authority}{path} HTTP/1.1\r\nHost: {authority}\r\n{header}\r\n")
+}
+
+#[tokio::test]
+async fn destination_policy_isolates_hosts_leases_and_redirects_before_dns() -> Result<()> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    let resolver = Arc::new(RecordingResolver::default());
+    let services = AuthorizationFixture::spawn_with_rules(json!([{"action":"ALLOW"}])).await?;
+    let mut authorization = services.settings();
+    authorization.services[0].policy_mode = PolicyMode::Destination;
+    let (clients, policies) = delegated_config(&format!("http://*:{port}/**"));
+    let harness = ProxyHarnessBuilder::new(&clients, &policies)?
+        .with_resolver(resolver.clone())
+        .with_settings(move |settings| settings.authorization = Some(authorization))
+        .spawn()
+        .await?;
+    let a = format!("A.Example.:{port}");
+    let b = format!("b.example:{port}");
+    let location = format!("http://{b}/download?x=%2F&x=2");
+    for token in [AUTHORIZATION_TOKEN, "second-lease"] {
+        let mut client = harness.connect().await?;
+        client
+            .write_all(proxy_get(&a, "/download", Some(token)).as_bytes())
+            .await?;
+        let (mut origin, _) =
+            tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+        let head = read_until_double_crlf(&mut origin).await?;
+        assert!(head.starts_with("GET /download HTTP/1.1"));
+        assert!(!head.contains(token));
+        origin
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npart")
+            .await?;
+        assert!(
+            read_until_double_crlf(&mut client)
+                .await?
+                .starts_with("HTTP/1.1 200")
+        );
+        let mut bytes = [0; 4];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut bytes)).await??;
+        assert_eq!(&bytes, b"part");
+        origin.write_all(b"rest").await?;
+        client.read_exact(&mut bytes).await?;
+        assert_eq!(&bytes, b"rest");
+
+        client
+            .write_all(proxy_get(&a, "/redirect", None).as_bytes())
+            .await?;
+        assert!(
+            read_until_double_crlf(&mut origin)
+                .await?
+                .starts_with("GET /redirect ")
+        );
+        origin
+            .write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await?;
+        let redirect = read_http_response_with_length(&mut client).await?;
+        assert!(redirect.starts_with("HTTP/1.1 302"));
+        assert!(redirect.contains(&location));
+
+        let mut follow = harness.connect().await?;
+        follow
+            .write_all(proxy_get(&b, "/download?x=%2F&x=2", Some(token)).as_bytes())
+            .await?;
+        assert!(
+            read_http_response_with_length(&mut follow)
+                .await?
+                .starts_with("HTTP/1.1 407")
+        );
+        client
+            .write_all(proxy_get(&b, "/other", None).as_bytes())
+            .await?;
+        assert!(
+            read_http_response_with_length(&mut client)
+                .await?
+                .starts_with("HTTP/1.1 407")
+        );
+    }
+    assert_eq!(*resolver.0.lock().unwrap(), ["a.example", "a.example"]);
+    {
+        let requests = services.policy_requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (pair, token) in requests
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip([AUTHORIZATION_TOKEN, "second-lease"])
+        {
+            for (call, host) in pair.iter().zip(["a.example", "b.example"]) {
+                assert_eq!(call["authorization_token"], token);
+                assert_eq!(call["source_ip"], "127.0.0.1");
+                assert_eq!(
+                    call["context"],
+                    json!({"kind":"http","host":host,"port":port})
+                );
+            }
+        }
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn request_policy_preserves_exact_target_without_logging_it() -> Result<()> {
+    let capture = LogCapture::new("info").await;
+    let origin = Http1Origin::spawn().await?;
+    let services = AuthorizationFixture::spawn_with_rules(json!([{"action":"ALLOW"}])).await?;
+    let mut authorization = services.settings();
+    authorization.services[0].policy_mode = PolicyMode::Request;
+    authorization.services[0].policy_include_query = true;
+    let (clients, policies) = delegated_config(&format!("http://{}/**", origin.addr));
+    let harness = ProxyHarnessBuilder::new(&clients, &policies)?
+        .with_settings(move |settings| {
+            settings.authorization = Some(authorization);
+            settings.log_queries = true;
+        })
+        .spawn()
+        .await?;
+    let path = "/sensitive-path/%2f";
+    for query in [
+        "",
+        "?",
+        "?x=1&x=2&key=secret-query",
+        "?x=2&x=1&key=secret-query",
+        "?",
+    ] {
+        let mut client = harness.connect().await?;
+        let target = format!("{path}{query}");
+        client
+            .write_all(
+                proxy_get(&origin.addr.to_string(), &target, Some(AUTHORIZATION_TOKEN)).as_bytes(),
+            )
+            .await?;
+        let response = read_http_response_with_length(&mut client).await?;
+        assert!(response.contains(&format!("path={target}\n")), "{response}");
+    }
+    {
+        let calls = services.policy_requests.lock().unwrap();
+        assert_eq!(calls.len(), 4);
+        assert!(calls[0]["context"].get("query").is_none());
+        assert_eq!(calls[1]["context"]["query"], "");
+        assert_eq!(calls[2]["context"]["query"], "x=1&x=2&key=secret-query");
+        assert_eq!(calls[3]["context"]["query"], "x=2&x=1&key=secret-query");
+        assert_eq!(calls[2]["context"]["path"], path);
+    }
+    let logs = capture.wait_for("policy allow decision").await?;
+    assert!(
+        !logs.contains("sensitive-path") && !logs.contains("secret-query"),
+        "{logs}"
+    );
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_approval_does_not_block_credentials_or_replay() -> Result<()> {
+    let origin = Http1Origin::spawn().await?;
+    let scope = format!("http://{}/credential", origin.addr);
+    let services = AuthorizationFixture::spawn(scope.clone()).await?;
+    let mut authorization = services.settings();
+    let service = &mut authorization.services[0];
+    service.policy_mode = PolicyMode::Request;
+    service.policy_timeout = Some(1);
+    service.max_concurrency = 1;
+    let (clients, policies) = TestConfigBuilder::new()
+        .default_client(&["local"])
+        .policy(PolicySpec::new("local").rule(RuleSpec::allow(
+            &["GET"],
+            format!("http://{}/**", origin.addr),
+        )))
+        .render();
+    let clients = with_delegated_authorization(clients, &scope, BodyAccess::None);
+    let harness = ProxyHarnessBuilder::new(&clients, &policies)?
+        .with_settings(move |settings| settings.authorization = Some(authorization))
+        .spawn()
+        .await?;
+    let send = |path| {
+        let request = proxy_get(&origin.addr.to_string(), path, Some(AUTHORIZATION_TOKEN));
+        let harness = &harness;
+        async move {
+            let mut client = harness.connect().await?;
+            client.write_all(request.as_bytes()).await?;
+            Ok::<_, anyhow::Error>(client)
+        }
+    };
+    let mut warm = send("/credential").await?;
+    assert!(
+        read_http_response_with_length(&mut warm)
+            .await?
+            .contains(PROTECTED_VALUE)
+    );
+    let mut pending = send("/pending").await?;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while services.policy_calls.load(Ordering::SeqCst) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    let mut ready = send("/credential").await?;
+    let result = tokio::time::timeout(
+        Duration::from_millis(700),
+        read_http_response_with_length(&mut ready),
+    )
+    .await??;
+    assert!(result.contains(PROTECTED_VALUE));
+    assert!(
+        read_http_response_with_length(&mut pending)
+            .await?
+            .starts_with("HTTP/1.1 502")
+    );
+    assert_eq!(services.policy_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(origin.requests.load(Ordering::SeqCst), 2);
     harness.shutdown().await;
     Ok(())
 }

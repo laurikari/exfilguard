@@ -59,6 +59,10 @@ where
 {
     type Output = ClientDisposition;
 
+    async fn wait_for_disconnect(&mut self) {
+        crate::proxy::request_pipeline::wait_for_http1_disconnect(self.reader).await;
+    }
+
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {
         let policy_eval::AllowOutcome { decision, log } = outcome;
 

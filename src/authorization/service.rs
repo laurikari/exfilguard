@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::{MethodMatch, RuleAction},
+    proxy::request::{ParsedRequest, scheme_name},
     tls::validation::CertificateValidity,
     util::normalize_mapped_ip,
 };
@@ -29,7 +30,7 @@ use crate::{
 use super::FinalizedRequestV1;
 use super::config::{
     AuthorizationClientCertificateSettings, AuthorizationServiceSettings, AuthorizationSettings,
-    buffered_body_memory_reservation,
+    PolicyMode, buffered_body_memory_reservation,
 };
 use super::credentials::CredentialPreparerClient;
 use super::policy::{
@@ -132,8 +133,29 @@ pub(crate) enum AuthorizationError {
     Timeout,
 }
 
+// This exact value scopes both cached results and in-flight work. Do not derive
+// Debug: the escaped path and query may contain secrets.
+#[derive(Clone, Hash, PartialEq, Eq, Serialize)]
+struct PolicyContext {
+    host: String,
+    port: u16,
+    kind: &'static str,
+    #[serde(flatten)]
+    request: Option<VisibleRequest>,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq, Serialize)]
+struct VisibleRequest {
+    scheme: &'static str,
+    method: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    query: Option<String>,
+}
+
 #[derive(Clone, Hash, PartialEq, Eq)]
 struct CacheKey {
+    context: Option<PolicyContext>,
     token_hash: [u8; 32],
     source_ip: IpAddr,
 }
@@ -148,12 +170,14 @@ type SharedResolution = watch::Receiver<Option<ResolutionResult>>;
 
 struct CacheState {
     entries: LruCache<CacheKey, CacheEntry>,
-    pending: HashMap<CacheKey, SharedResolution>,
+    pending: HashMap<CacheKey, watch::Sender<Option<ResolutionResult>>>,
     pending_capacity: usize,
 }
 
 #[derive(Clone, Serialize)]
 struct PolicyRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context: Option<&'a PolicyContext>,
     authorization_token: &'a str,
     audience: &'a str,
     source_ip: IpAddr,
@@ -229,7 +253,7 @@ trait PolicyClient: Send + Sync {
 struct HttpsPolicyClient {
     client: AuthorizationHttpClient,
     url: reqwest::Url,
-    concurrency: Arc<Semaphore>,
+    concurrency: Semaphore,
     max_response_size: usize,
     timeout: Duration,
 }
@@ -307,6 +331,8 @@ struct PolicyResolver {
 }
 
 pub(crate) struct AuthorizationService {
+    mode: PolicyMode,
+    include_query: bool,
     name: Arc<str>,
     audience: Arc<str>,
     resolver: Arc<PolicyResolver>,
@@ -458,17 +484,21 @@ impl AuthorizationService {
                 client
             }
         };
-        let concurrency = Arc::new(Semaphore::new(service.max_concurrency));
+        let policy_limit = service
+            .policy_max_concurrency
+            .unwrap_or(service.max_concurrency);
         let policy_client: Arc<dyn PolicyClient> = Arc::new(HttpsPolicyClient {
             client: client.clone(),
             url: reqwest::Url::parse(&service.policy_url)?,
-            concurrency: concurrency.clone(),
+            concurrency: Semaphore::new(policy_limit),
             max_response_size: settings.max_policy_response_size,
-            timeout: Duration::from_secs(service.timeout),
+            timeout: Duration::from_secs(service.policy_timeout.unwrap_or(service.timeout)),
         });
         let cache_capacity = NonZeroUsize::new(settings.policy_cache_capacity)
             .expect("validated nonzero policy cache capacity");
         Ok(Self {
+            mode: service.policy_mode,
+            include_query: service.policy_include_query,
             name,
             audience: audience.clone(),
             resolver: Arc::new(PolicyResolver {
@@ -487,7 +517,6 @@ impl AuthorizationService {
             credential_preparer: CredentialPreparerClient::new(
                 service,
                 client,
-                concurrency,
                 settings.max_credential_response_size,
             )?,
             max_protected_headers: settings.max_protected_headers,
@@ -498,14 +527,59 @@ impl AuthorizationService {
         &self.name
     }
 
+    pub(crate) fn contextual(&self) -> bool {
+        self.mode != PolicyMode::Token
+    }
+
+    fn context(&self, parsed: &ParsedRequest) -> Option<PolicyContext> {
+        if !self.contextual() {
+            return None;
+        }
+        // In destination mode an inspected request rechecks the CONNECT
+        // destination's rules. Request mode always asks for the inner request.
+        let connect = parsed.method == Method::CONNECT
+            || (self.mode == PolicyMode::Destination && parsed.flow.is_some());
+        let request = (self.mode == PolicyMode::Request && !connect).then(|| {
+            let (path, query) = match parsed.path.split_once('?') {
+                Some((path, query)) => (path, self.include_query.then(|| query.to_owned())),
+                None => (parsed.path.as_str(), None),
+            };
+            VisibleRequest {
+                scheme: scheme_name(parsed.scheme),
+                method: parsed.method.to_string(),
+                path: path.to_owned(),
+                query,
+            }
+        });
+        Some(PolicyContext {
+            host: parsed.host.clone(),
+            port: parsed.port.unwrap_or_else(|| parsed.scheme.default_port()),
+            kind: if connect { "connect" } else { "http" },
+            request,
+        })
+    }
+
     pub(crate) async fn resolve(
         &self,
         token: &Arc<AuthorizationToken>,
         peer: SocketAddr,
+        parsed: &ParsedRequest,
         request_deadline: Option<std::time::Instant>,
-    ) -> Result<Arc<ResolvedAuthorizationPolicy>, AuthorizationError> {
+    ) -> ResolutionResult {
+        self.resolve_context(token, peer, self.context(parsed), request_deadline)
+            .await
+    }
+
+    async fn resolve_context(
+        &self,
+        token: &Arc<AuthorizationToken>,
+        peer: SocketAddr,
+        context: Option<PolicyContext>,
+        request_deadline: Option<std::time::Instant>,
+    ) -> ResolutionResult {
         let source_ip = normalize_mapped_ip(peer.ip());
         let key = CacheKey {
+            context,
             token_hash: token.hash(),
             source_ip,
         };
@@ -529,13 +603,13 @@ impl AuthorizationService {
                 cache.entries.pop(&key);
             }
             if let Some(resolution) = cache.pending.get(&key) {
-                (resolution.clone(), None)
+                (resolution.subscribe(), None)
             } else {
                 if cache.pending.len() >= cache.pending_capacity {
                     return Err(AuthorizationError::Unavailable);
                 }
                 let (sender, receiver) = watch::channel(None);
-                cache.pending.insert(key.clone(), receiver.clone());
+                cache.pending.insert(key.clone(), sender.clone());
                 (receiver, Some(sender))
             }
         };
@@ -546,7 +620,11 @@ impl AuthorizationService {
             let token = token.clone();
             let negative_cache_duration = self.negative_cache_duration;
             tokio::spawn(async move {
-                let result = resolver.resolve_uncached(&token, peer, source_ip).await;
+                let result = tokio::select! {
+                    biased;
+                    _ = sender.closed(), if key.context.is_some() => Err(AuthorizationError::Unavailable),
+                    result = resolver.resolve_uncached(&token, peer, &key) => result,
+                };
                 let mut cache = cache.lock().await;
                 cache.pending.remove(&key);
                 match &result {
@@ -577,11 +655,13 @@ impl PolicyResolver {
         &self,
         token: &AuthorizationToken,
         peer: SocketAddr,
-        source_ip: IpAddr,
+        key: &CacheKey,
     ) -> Result<Arc<ResolvedAuthorizationPolicy>, AuthorizationError> {
+        let source_ip = key.source_ip;
         let bytes = self
             .policy_client
             .resolve_policy(PolicyRequest {
+                context: key.context.as_ref(),
                 authorization_token: token.token(),
                 audience: &self.audience,
                 source_ip,
@@ -813,7 +893,6 @@ pub(super) fn parse_methods(methods: Option<Vec<String>>) -> Result<MethodMatch>
 #[derive(Clone)]
 struct AuthorizationClientConfig {
     roots: Arc<Vec<reqwest::Certificate>>,
-    timeout: Duration,
 }
 
 impl AuthorizationClientConfig {
@@ -835,7 +914,6 @@ impl AuthorizationClientConfig {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             roots: Arc::new(roots),
-            timeout: Duration::from_secs(settings.timeout),
         })
     }
 
@@ -848,8 +926,7 @@ impl AuthorizationClientConfig {
             .redirect(RedirectPolicy::none())
             .tls_certs_only(self.roots.iter().cloned())
             .identity(identity)
-            .timeout(self.timeout)
-            .connect_timeout(self.timeout)
+            .retry(reqwest::retry::never())
             .build()
             .context("failed to build authorization-service HTTPS client")
     }
@@ -1082,6 +1159,10 @@ mod tests {
         let service_settings = AuthorizationServiceSettings {
             name: "test".to_string(),
             audience: "test-audience".to_string(),
+            policy_mode: Default::default(),
+            policy_include_query: false,
+            policy_timeout: None,
+            policy_max_concurrency: None,
             policy_url: "https://example.invalid/policy".to_string(),
             credential_url: "https://example.invalid/credential".to_string(),
             server_ca_cert: "unused-ca".into(),
@@ -1093,6 +1174,8 @@ mod tests {
             max_concurrency: 1,
         };
         AuthorizationService {
+            mode: PolicyMode::Token,
+            include_query: false,
             name: Arc::from("test"),
             audience: audience.clone(),
             resolver: Arc::new(PolicyResolver {
@@ -1111,7 +1194,6 @@ mod tests {
             credential_preparer: CredentialPreparerClient::new(
                 &service_settings,
                 AuthorizationHttpClient::new(reqwest::Client::new(), None),
-                Arc::new(Semaphore::new(1)),
                 1024,
             )
             .unwrap(),
@@ -1307,8 +1389,14 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard cached-token", 128).unwrap();
         let peer = "192.0.2.10:1234".parse().unwrap();
 
-        service.resolve(&token, peer, None).await.unwrap();
-        service.resolve(&token, peer, None).await.unwrap();
+        service
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
+        service
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 1);
     }
@@ -1324,10 +1412,22 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard shared-token", 128).unwrap();
         let peer = "192.0.2.10:1234".parse().unwrap();
 
-        first.resolve(&token, peer, None).await.unwrap();
-        second.resolve(&token, peer, None).await.unwrap();
-        first.resolve(&token, peer, None).await.unwrap();
-        second.resolve(&token, peer, None).await.unwrap();
+        first
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
+        second
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
+        first
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
+        second
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
 
         assert_eq!(first_client.calls.load(Ordering::SeqCst), 1);
         assert_eq!(second_client.calls.load(Ordering::SeqCst), 1);
@@ -1343,10 +1443,13 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard revoked-token", 128).unwrap();
         let peer = "192.0.2.10:1234".parse().unwrap();
 
-        service.resolve(&token, peer, None).await.unwrap();
+        service
+            .resolve_context(&token, peer, None, None)
+            .await
+            .unwrap();
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(matches!(
-            service.resolve(&token, peer, None).await,
+            service.resolve_context(&token, peer, None, None).await,
             Err(AuthorizationError::Denied)
         ));
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 2);
@@ -1362,11 +1465,11 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard shared-token", 128).unwrap();
 
         service
-            .resolve(&token, "192.0.2.10:1234".parse().unwrap(), None)
+            .resolve_context(&token, "192.0.2.10:1234".parse().unwrap(), None, None)
             .await
             .unwrap();
         service
-            .resolve(&token, "192.0.2.11:1234".parse().unwrap(), None)
+            .resolve_context(&token, "192.0.2.11:1234".parse().unwrap(), None, None)
             .await
             .unwrap();
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 2);
@@ -1384,15 +1487,58 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard mapped-source-token", 128).unwrap();
 
         service
-            .resolve(&token, "[::ffff:192.0.2.10]:1234".parse().unwrap(), None)
+            .resolve_context(
+                &token,
+                "[::ffff:192.0.2.10]:1234".parse().unwrap(),
+                None,
+                None,
+            )
             .await
             .unwrap();
         service
-            .resolve(&token, "192.0.2.10:4321".parse().unwrap(), None)
+            .resolve_context(&token, "192.0.2.10:4321".parse().unwrap(), None, None)
             .await
             .unwrap();
 
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn contextual_singleflight_releases_only_after_last_waiter_disconnects() {
+        use crate::config::Scheme;
+        use crate::proxy::request::parse_http1_request;
+        let backend = Arc::new(PendingPolicyClient {
+            calls: AtomicUsize::new(0),
+        });
+        let mut service = test_service(backend.clone(), Duration::from_secs(30));
+        service.mode = PolicyMode::Request;
+        let peer = "192.0.2.1:1234".parse().unwrap();
+        let token = AuthorizationToken::parse(b"ExfilGuard token", 128).unwrap();
+        let start = |method, url| {
+            let parsed = parse_http1_request(method, url, None, Scheme::Http).unwrap();
+            let mut lookup =
+                Box::pin(service.resolve_context(&token, peer, service.context(&parsed), None));
+            assert!(futures::FutureExt::now_or_never(lookup.as_mut()).is_none());
+            lookup
+        };
+        let one = start(Method::GET, "http://A.example./a?secret");
+        let same = start(Method::GET, "http://a.example:80/a?other");
+        let others = [
+            start(Method::GET, "http://b.example/a"),
+            start(Method::GET, "http://a.example:81/a"),
+            start(Method::GET, "http://a.example/b"),
+            start(Method::HEAD, "http://a.example/a"),
+            start(Method::GET, "https://a.example:80/a"),
+        ];
+        tokio::task::yield_now().await;
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 6);
+        drop(one);
+        drop(others);
+        tokio::task::yield_now().await;
+        assert_eq!(service.cache.lock().await.pending.len(), 1);
+        drop(same);
+        tokio::task::yield_now().await;
+        assert!(service.cache.lock().await.pending.is_empty());
     }
 
     #[tokio::test]
@@ -1406,7 +1552,7 @@ mod tests {
         let first = tokio::spawn({
             let service = service.clone();
             let token = token.clone();
-            async move { service.resolve(&token, peer, None).await }
+            async move { service.resolve_context(&token, peer, None, None).await }
         });
         while policy_client.calls.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
@@ -1414,7 +1560,7 @@ mod tests {
         let second = tokio::spawn({
             let service = service.clone();
             let token = token.clone();
-            async move { service.resolve(&token, peer, None).await }
+            async move { service.resolve_context(&token, peer, None, None).await }
         });
         tokio::task::yield_now().await;
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 1);
@@ -1433,7 +1579,7 @@ mod tests {
             let expected_calls = policy_client.calls.load(Ordering::SeqCst) + 1;
             let task = tokio::spawn({
                 let service = service.clone();
-                async move { service.resolve(&token, peer, None).await }
+                async move { service.resolve_context(&token, peer, None, None).await }
             });
             while policy_client.calls.load(Ordering::SeqCst) < expected_calls {
                 tokio::task::yield_now().await;
@@ -1443,14 +1589,14 @@ mod tests {
 
         let saturated = AuthorizationToken::parse(b"ExfilGuard saturated-token", 128).unwrap();
         assert!(matches!(
-            service.resolve(&saturated, peer, None).await,
+            service.resolve_context(&saturated, peer, None, None).await,
             Err(AuthorizationError::Unavailable)
         ));
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 16);
 
         let coalesced = tokio::spawn({
             let service = service.clone();
-            async move { service.resolve(&token, peer, None).await }
+            async move { service.resolve_context(&token, peer, None, None).await }
         });
         tokio::task::yield_now().await;
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 16);
@@ -1478,7 +1624,7 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard constrained-token", 128).unwrap();
         assert!(matches!(
             service
-                .resolve(&token, "192.0.2.21:1234".parse().unwrap(), None)
+                .resolve_context(&token, "192.0.2.21:1234".parse().unwrap(), None, None)
                 .await,
             Err(AuthorizationError::Denied)
         ));
@@ -1494,12 +1640,12 @@ mod tests {
         let token = AuthorizationToken::parse(b"ExfilGuard unknown-field-token", 128).unwrap();
         assert!(matches!(
             service
-                .resolve(&token, "192.0.2.22:1234".parse().unwrap(), None)
+                .resolve_context(&token, "192.0.2.22:1234".parse().unwrap(), None, None)
                 .await,
             Err(AuthorizationError::Unavailable)
         ));
         service
-            .resolve(&token, "192.0.2.22:1234".parse().unwrap(), None)
+            .resolve_context(&token, "192.0.2.22:1234".parse().unwrap(), None, None)
             .await
             .unwrap();
         assert_eq!(unknown.calls.load(Ordering::SeqCst), 2);

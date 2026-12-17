@@ -3,7 +3,7 @@
 An authorization service has two HTTPS JSON endpoints. The policy endpoint returns rules for an
 authorization token. The credential endpoint returns authentication headers for one allowed request.
 
-ExfilGuard uses the same client certificate and limit on simultaneous calls for both endpoints. It
+ExfilGuard uses the same client certificate and separate concurrency limits for the two endpoints. It
 does not follow redirects or use proxy settings from the environment. All bodies use
 `application/json`. Unknown fields in a response are rejected.
 
@@ -18,6 +18,53 @@ ExfilGuard sends:
   "source_ip": "192.0.2.10"
 }
 ```
+
+The default `policy_mode = "token"` sends exactly those three fields.
+With `policy_mode = "destination"`, a CONNECT to `Example.COM.:443` adds a
+`context` object to the same POST, before destination DNS or connection setup.
+
+```json
+{
+  "authorization_token": "example-token",
+  "audience": "deployment-prod",
+  "source_ip": "192.0.2.10",
+  "context": {"kind": "connect", "host": "example.com", "port": 443}
+}
+```
+
+The host is the policy hostname or canonical IP literal without brackets. The
+port includes any scheme default. Ordinary HTTP uses `kind = "http"`. In
+destination mode inspected requests recheck the rules for the CONNECT
+destination, using the same context to refresh an expired decision.
+
+With `policy_mode = "request"`, CONNECT still uses the context above. Each
+visible request, including an inspected HTTP/1 or HTTP/2 request, gets its own
+policy evaluation. For example, with `policy_include_query = true` a GET
+inside the connection above would supply this context.
+
+```json
+{
+  "kind": "http",
+  "host": "example.com",
+  "port": 443,
+  "scheme": "https",
+  "method": "GET",
+  "path": "/objects/a%2Fb",
+  "query": "part=2&part=1"
+}
+```
+
+The path retains the forwarded spelling, including escapes. Local and returned
+rules still match the canonical policy path. Query disclosure is off by default.
+When enabled, an absent query omits the field, a trailing `?` sends `""`, and
+all other queries retain their exact spelling after the first `?`. The service
+must protect these values as secrets.
+
+Both successful and denied cache entries and concurrent lookups are scoped to
+the service, token, source IP and entire supplied context. A redirect is passed
+back to the client. Following it triggers normal authorization of the new
+target, even on a new connection with the same lease. Approval never relaxes
+local policy, inspection or credential limits.
 
 An active response has this shape:
 

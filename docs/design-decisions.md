@@ -191,6 +191,10 @@ The method restriction follows HTTP idempotency semantics when delivery to the
 origin is ambiguous. Non-idempotent methods and extension methods whose
 semantics ExfilGuard cannot establish are not retried automatically.
 
+Delegated requests further restrict transport retries to GET and HEAD. A write
+may have reached the origin despite a stale connection error. An approval
+timeout terminates the request without starting a transport attempt.
+
 Requests with service-supplied authentication headers are never retried, even
 when they are bodyless and idempotent. The service prepared those headers for
 one exact request. A retry would have to ask the service for new headers.
@@ -425,6 +429,19 @@ authentication. ExfilGuard keeps the token with the connection. Policy cache
 entries are separated by service, token hash, source address, and audience. A
 malformed or changed token denies the request. So does an inactive or expired
 service policy. Requests without credentials use anonymous selection instead.
+
+A service can scope a lookup to a destination or to a visible request. The
+same context is serialized and compared for cache entries and concurrent
+lookups. Destination mode reuses the CONNECT destination policy under
+inspection, applying its rules to every inner request. Request mode separates
+transport preflight from the inner decision, including across multiplexed
+streams. The service sees the escaped forwarding path and optionally the exact
+query. Both contextual modes suppress URL paths and queries in proxy logs.
+
+Human approval can take longer than credential preparation. Independent
+deadlines and concurrency pools prevent waiting approvals from occupying the
+slots needed by already authorized downloads. A shared contextual lookup is
+cancelled when its last waiter goes away.
 
 For inspected HTTPS, the token from `CONNECT` also applies to the decrypted
 requests. ExfilGuard checks the current service policy for each one. It denies

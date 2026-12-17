@@ -36,7 +36,7 @@ pub struct FilteredAddresses {
 }
 
 #[async_trait]
-pub(crate) trait UpstreamResolver: Send + Sync {
+pub trait UpstreamResolver: Send + Sync {
     async fn resolve_filtered(
         &self,
         host: &str,

@@ -667,7 +667,28 @@ are optional:
 
 These settings belong under `[authorization]`. Each `[[authorization.service]]` also accepts an
 optional `timeout` (5 seconds by default) and `max_concurrency` (32 simultaneous calls by default).
-Both policy and credential calls use these values.
+Credential calls use these values. Policy calls use their own pool and default
+to the same limits. Set these optional keys on `[[authorization.service]]`
+before its client certificate table to enable destination approval.
+
+```toml
+policy_mode = "destination"
+policy_timeout = 90
+policy_max_concurrency = 16
+```
+
+`policy_timeout` covers the entire lookup in seconds, including waiting for a
+policy slot. An earlier HTTP request deadline still applies. Timeouts, service
+failures and denials fail closed without replay. Budget for both pools in the
+service. For example, 16 policy slots and 32 credential slots permit up to
+48 simultaneous calls.
+
+The default mode `token` keeps the original wire format. Use `destination` for
+a host, port and request kind, or `request` to separately authorize each visible
+method, scheme and escaped path, including inside inspected HTTPS. Only
+`request` accepts `policy_include_query = true`. Both contextual modes suppress
+request paths and queries in proxy logs even when `log_queries` is enabled.
+See the [policy request format](authorization-service.md#policy).
 
 Then assign the service in the client configuration:
 
@@ -713,8 +734,9 @@ ExfilGuard process, must not be a symlink, and must have mode `0400` or `0600`. 
 resolved from the main configuration directory. Vault-backed client keys are never written to
 disk.
 
-Each named service has its own policy cache. Policy and credential calls to that service share its
-`max_concurrency` limit.
+Each named service has its own policy cache. Keep cache lifetimes short enough
+for the required revocation latency. The earlier of `cache_until`, `expires_at`
+and `max_policy_cache_duration` bounds reuse of an active response.
 
 `body_access = "none"` permits credentials only on requests without a body. `"bounded_payload"`
 lets the service receive a size-limited body, for example to sign it. Requests that use credentials

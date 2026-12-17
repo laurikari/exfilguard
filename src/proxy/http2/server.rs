@@ -336,14 +336,15 @@ async fn process_downstream_request(
             .method(request.method().as_str())
             .scheme("https")
             .host(request.uri().host().unwrap_or(""))
-            .path(crate::proxy::request::request_target_for_log(
-                request
-                    .uri()
-                    .path_and_query()
-                    .map(|value| value.as_str())
-                    .unwrap_or("/"),
-                app.settings.log_queries,
-            ))
+            .path(
+                session.target_log(&app).render(
+                    request
+                        .uri()
+                        .path_and_query()
+                        .map(|value| value.as_str())
+                        .unwrap_or("/"),
+                ),
+            )
             .apply_flow_context(Some(&inspected.flow), request.method().as_str())
             .status(status)
             .decision("DENY")
@@ -380,7 +381,8 @@ async fn process_downstream_request(
         }
     };
     let ctx = DownstreamRequestCtx::new(meta, body, respond, peer, snapshot, start, &app);
-    ctx.handle(upstream, inspected).await
+    let target_log = session.target_log(&app);
+    ctx.handle(upstream, inspected, target_log).await
 }
 
 struct DownstreamRequestCtx {
@@ -397,7 +399,6 @@ struct DownstreamRequestCtx {
     max_request_body_size: usize,
     max_request_header_bytes: usize,
     max_response_header_bytes: usize,
-    log_queries: bool,
     cache: Option<Arc<HttpCache>>,
     log_tracker: AllowLogTracker,
     authorization: Option<Arc<crate::authorization::AuthorizationServices>>,
@@ -413,7 +414,6 @@ impl DownstreamRequestCtx {
         start: Instant,
         app: &AppContext,
     ) -> Self {
-        let log_queries = app.settings.log_queries;
         let request_base = meta.request_line_bytes + meta.header_bytes as u64;
         Self {
             peer,
@@ -429,7 +429,6 @@ impl DownstreamRequestCtx {
             max_request_body_size: app.settings.max_request_body_size,
             max_request_header_bytes: app.settings.max_request_header_size,
             max_response_header_bytes: app.settings.max_response_header_size,
-            log_queries,
             cache: app.cache.clone(),
             log_tracker: AllowLogTracker::new(request_base, start),
             authorization: app.authorization.clone(),
@@ -440,6 +439,7 @@ impl DownstreamRequestCtx {
         mut self,
         upstream: Arc<Mutex<Http2Upstream>>,
         inspected: InspectedConnection,
+        target_log: crate::proxy::request::TargetLog,
     ) -> Result<()> {
         self.meta.parsed.flow = Some(inspected.flow);
         self.meta.parsed.client_name = inspected.client_session.client_name();
@@ -450,13 +450,7 @@ impl DownstreamRequestCtx {
             send_error_response(&mut self.respond, status, body, None).await?;
             self.meta
                 .parsed
-                .access_log_builder(
-                    self.peer,
-                    crate::proxy::request::request_target_for_log(
-                        &self.meta.parsed.path,
-                        self.log_queries,
-                    ),
-                )
+                .access_log_builder(self.peer, target_log.render(&self.meta.parsed.path))
                 .status(status)
                 .decision("ERROR")
                 .error_reason("misdirected_request")
@@ -466,7 +460,6 @@ impl DownstreamRequestCtx {
             return Ok(());
         }
         let peer = self.peer;
-        let log_queries = self.log_queries;
         let snapshot = self.snapshot.clone();
         let parsed_for_policy = self.meta.parsed.clone();
         let authorization = self.authorization.clone();
@@ -483,7 +476,7 @@ impl DownstreamRequestCtx {
                 .as_deref()
                 .map(|authorization| (authorization, authorization_token.as_ref())),
             handler.ctx.request_deadline.instant(),
-            log_queries,
+            target_log,
             PolicyLogConfig::http1(),
             &mut handler,
         )
@@ -774,6 +767,10 @@ fn credential_body_buffer_limit(declared: Option<usize>, maximum: usize) -> Resu
 #[async_trait]
 impl<'req> RequestHandler<'req> for Http2RequestHandler {
     type Output = ();
+
+    async fn wait_for_disconnect(&mut self) {
+        let _ = poll_fn(|cx| self.ctx.respond.poll_reset(cx)).await;
+    }
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {
         let policy_eval::AllowOutcome { decision, log } = outcome;

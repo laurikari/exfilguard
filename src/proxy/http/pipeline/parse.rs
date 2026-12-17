@@ -10,7 +10,7 @@ use crate::proxy::{
     forward_error::MisdirectedRequest,
     forward_limits::AllowLogTracker,
     policy_eval::PolicyLogConfig,
-    request::{RequestFlowContext, parse_http1_request, request_target_for_log, scheme_name},
+    request::{RequestFlowContext, parse_http1_request, scheme_name},
     request_pipeline,
 };
 
@@ -50,7 +50,8 @@ where
         start,
         app.settings.request_total_timeout(),
     );
-    let logged_target = request_target_for_log(&target, app.settings.log_queries);
+    let target_log = client_session.target_log(app);
+    let logged_target = target_log.render(&target);
     let content_length = headers.content_length();
 
     let expect_continue = match headers.expect_continue() {
@@ -146,7 +147,7 @@ where
             warn!(
                 peer = %peer,
                 target = %logged_target,
-                error = ?err,
+                error_category = reason,
                 "failed to parse HTTP request target"
             );
             respond_with_access_log(
@@ -201,7 +202,7 @@ where
             .as_deref()
             .map(|authorization| (authorization, authorization_token.as_ref())),
         request_deadline.instant(),
-        app.settings.log_queries,
+        target_log,
         PolicyLogConfig::http1(),
         &mut handler,
     )
