@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,6 +8,7 @@ use rustls::{
     ServerConfig,
     crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::{NoServerSessionStorage, ProducesTickets},
 };
 use time::OffsetDateTime;
 use tokio::{
@@ -20,26 +22,152 @@ use super::{
     validation::CertificateValidity,
     vault::{self, VaultClient},
 };
-use crate::settings::ProxyTlsSettings;
+use crate::settings::{ProxyTlsSettings, RelaySettings, Settings};
+
+#[derive(Clone)]
+pub(crate) struct ListenerTls {
+    pub(crate) proxy: Option<Arc<ProxyTls>>,
+    pub(crate) relay: Option<Arc<RelayTls>>,
+}
+
+impl ListenerTls {
+    pub(crate) async fn load(settings: &Settings, vault: Option<Arc<VaultClient>>) -> Result<Self> {
+        let proxy = match &settings.proxy_tls {
+            Some(source) => Some(ProxyTls::new(source, vault).await?),
+            None => None,
+        };
+        let relay = match &settings.relay {
+            Some(settings) => Some(Arc::new(RelayTls {
+                current: RwLock::new(RelayTls::load(settings).await?),
+            })),
+            None => None,
+        };
+        Ok(Self { proxy, relay })
+    }
+}
+
+pub(crate) struct RelayTls {
+    current: RwLock<Arc<ServerIdentity>>,
+}
+
+impl RelayTls {
+    async fn load(settings: &RelaySettings) -> Result<Arc<ServerIdentity>> {
+        let settings = settings.clone();
+        tokio::task::spawn_blocking(move || {
+            ServerIdentity::from_files(
+                &settings.cert,
+                &settings.key,
+                Some(&settings.client_ca_cert),
+            )
+            .map(Arc::new)
+        })
+        .await
+        .context("relay TLS certificate worker failed")?
+    }
+
+    pub(crate) async fn reload(&self, settings: &RelaySettings) -> Result<()> {
+        let next = Self::load(settings).await?;
+        *self.current.write() = next;
+        Ok(())
+    }
+
+    pub(crate) async fn accept(
+        &self,
+        stream: TcpStream,
+        deadline: Duration,
+    ) -> Result<TlsStream<TcpStream>> {
+        let identity = self.current.read().clone();
+        identity.accept(stream, deadline).await
+    }
+}
 
 struct ServerIdentity {
     config: Arc<ServerConfig>,
     validity: CertificateValidity,
 }
 
+#[derive(Debug)]
+struct DisabledTickets;
+
+impl ProducesTickets for DisabledTickets {
+    fn enabled(&self) -> bool {
+        false
+    }
+    fn lifetime(&self) -> u32 {
+        0
+    }
+    fn encrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+    fn decrypt(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
 impl ServerIdentity {
-    fn new(chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Self> {
+    fn from_files(cert: &Path, key: &Path, client_ca: Option<&Path>) -> Result<Self> {
+        let chain = vault::read_public_certificate_bundle(cert)?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        let bytes = vault::read_secret_bytes(key)?;
+        let key = PrivateKeyDer::from_pem_slice(&bytes).context("invalid proxy TLS private key")?;
+        Self::new(chain, key, client_ca)
+    }
+
+    fn new(
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+        client_ca: Option<&Path>,
+    ) -> Result<Self> {
         let validity = super::validation::validate_server_certificate_chain(&chain)?;
-        let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let builder = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?;
+        let builder = match client_ca {
+            Some(ca) => {
+                let mut roots = rustls::RootCertStore::empty();
+                for der in vault::read_public_certificate_bundle(ca)? {
+                    roots.add(CertificateDer::from(der))?;
+                }
+                let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .build()
+                .context("invalid relay client CA")?;
+                builder.with_client_cert_verifier(verifier)
+            }
+            None => builder.with_no_client_auth(),
+        };
+        let mut config = builder
             .with_single_cert(chain, key)
             .context("invalid proxy server certificate or private key")?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        if client_ca.is_none() {
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        } else {
+            // Relay client authentication must be checked on every new
+            // connection, including after certificate expiry or CA rotation.
+            config.session_storage = Arc::new(NoServerSessionStorage {});
+            config.ticketer = Arc::new(DisabledTickets);
+        }
         Ok(Self {
             config: Arc::new(config),
             validity,
         })
+    }
+
+    async fn accept(&self, stream: TcpStream, deadline: Duration) -> Result<TlsStream<TcpStream>> {
+        self.check_validity()?;
+        let stream = timeout(
+            deadline,
+            TlsAcceptor::from(self.config.clone()).accept(stream),
+        )
+        .await
+        .context("proxy TLS handshake timed out")?
+        .context("proxy TLS handshake failed")?;
+        self.check_validity()?;
+        Ok(stream)
     }
 
     fn check_validity(&self) -> Result<()> {
@@ -92,25 +220,16 @@ impl ProxyTls {
         match source {
             ProxyTlsSettings::Files { cert, key } => {
                 let (cert, key) = (cert.clone(), key.clone());
-                tokio::task::spawn_blocking(move || {
-                    let chain = vault::read_public_certificate_bundle(&cert)?
-                        .into_iter()
-                        .map(CertificateDer::from)
-                        .collect();
-                    let bytes = vault::read_secret_bytes(&key)?;
-                    let key = PrivateKeyDer::from_pem_slice(&bytes)
-                        .context("invalid proxy TLS private key")?;
-                    ServerIdentity::new(chain, key)
-                })
-                .await
-                .context("proxy certificate file worker failed")?
+                tokio::task::spawn_blocking(move || ServerIdentity::from_files(&cert, &key, None))
+                    .await
+                    .context("proxy certificate file worker failed")?
             }
             ProxyTlsSettings::Vault { role, server_name } => {
                 let certificate = vault
                     .context("Vault-backed proxy TLS requires [vault]")?
                     .issue_server_certificate(role, server_name)
                     .await?;
-                let identity = ServerIdentity::new(certificate.chain, certificate.key)?;
+                let identity = ServerIdentity::new(certificate.chain, certificate.key, None)?;
                 ensure!(
                     identity.validity.not_after - OffsetDateTime::now_utc()
                         > identity.renewal_threshold(),
@@ -138,16 +257,7 @@ impl ProxyTls {
         deadline: Duration,
     ) -> Result<TlsStream<TcpStream>> {
         let identity = self.current.read().clone();
-        identity.check_validity()?;
-        let stream = timeout(
-            deadline,
-            TlsAcceptor::from(identity.config.clone()).accept(stream),
-        )
-        .await
-        .context("proxy TLS handshake timed out")?
-        .context("proxy TLS handshake failed")?;
-        identity.check_validity()?;
-        Ok(stream)
+        identity.accept(stream, deadline).await
     }
 
     pub(crate) async fn reload_files(&self) -> Result<()> {
@@ -198,6 +308,7 @@ impl ProxyTls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair};
     use rustls::{RootCertStore, pki_types::ServerName};
     use std::{fs, os::unix::fs::PermissionsExt};
     use tempfile::TempDir;
@@ -215,6 +326,24 @@ mod tests {
         fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         ProxyTlsSettings::Files { cert, key }
+    }
+
+    #[test]
+    fn relay_tls_does_not_resume_client_authentication() -> Result<()> {
+        let dir = TempDir::new()?;
+        let server = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let ca_key = KeyPair::generate()?;
+        let mut ca_params = CertificateParams::new(vec!["relay-ca".into()])?;
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = ca_params.self_signed(&ca_key)?;
+        let ca_path = dir.path().join("relay-ca.pem");
+        fs::write(&ca_path, ca.pem())?;
+        fs::set_permissions(&ca_path, fs::Permissions::from_mode(0o644))?;
+        let key = PrivateKeyDer::from_pem_slice(server.signing_key.serialize_pem().as_bytes())?;
+        let identity = ServerIdentity::new(vec![server.cert.der().clone()], key, Some(&ca_path))?;
+        assert!(!identity.config.session_storage.can_cache());
+        assert!(!identity.config.ticketer.enabled());
+        Ok(())
     }
 
     async fn connect(

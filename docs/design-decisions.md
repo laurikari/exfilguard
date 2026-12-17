@@ -352,7 +352,7 @@ general rules and know what will happen.
 
 ## Credentials select a connection identity within source restrictions
 
-The first request selects an anonymous, password, or lease-token client.
+On the ordinary listener the first request selects an anonymous, password, or lease-token client.
 Anonymous and lease-token clients are selected by source address within their
 own category. Basic authentication selects a password client by its unique
 name, then checks its source selector and password hash. Categories may share
@@ -424,11 +424,23 @@ output.
 
 ### Delegated authorization
 
-A client that uses an authorization service sends its token with proxy
-authentication. ExfilGuard keeps the token with the connection. Policy cache
+The dedicated relay listener uses a separate mutual TLS configuration. A
+trusted relay sends one length-prefixed lease before the ordinary proxy stream.
+The TCP peer address selects a lease client. PROXY headers and anonymous
+selection are unavailable on this socket. A write-once session binding keeps
+the lease and selected service fixed through CONNECT and inspection. Rejecting
+all subsequent proxy credentials avoids ambiguity between the relay and the
+workload. The relay authenticates during TLS setup. The policy service validates
+the lease with the first lookup so there is no destination-free approval step.
+Relay TLS resumption is disabled so every connection presents a currently valid
+client certificate under the current relay CA. This trades an extra handshake
+for reliable certificate expiry and CA rotation enforcement.
+
+On the ordinary listener the client supplies the lease in a proxy header.
+ExfilGuard keeps the token with the connection. Policy cache
 entries are separated by service, token hash, source address, and audience. A
 malformed or changed token denies the request. So does an inactive or expired
-service policy. Requests without credentials use anonymous selection instead.
+service policy. On this listener, requests without credentials on a new connection use anonymous selection.
 
 A service can scope a lookup to a destination or to a visible request. The
 same context is serialized and compared for cache entries and concurrent
@@ -440,8 +452,9 @@ query. Both contextual modes suppress URL paths and queries in proxy logs.
 
 Human approval can take longer than credential preparation. Independent
 deadlines and concurrency pools prevent waiting approvals from occupying the
-slots needed by already authorized downloads. A shared contextual lookup is
-cancelled when its last waiter goes away.
+slots needed by already authorized downloads. An in-flight lookup is cancelled
+when its last waiter goes away, in every policy mode. A later request starts a
+new lookup rather than reviving abandoned work.
 
 For inspected HTTPS, the token from `CONNECT` also applies to the decrypted
 requests. ExfilGuard checks the current service policy for each one. It denies
@@ -473,6 +486,12 @@ the header positions approved by the client configuration. A unique ID and a
 hash of the request tie the reply to that request. ExfilGuard sends nothing to
 the API until this succeeds. A body may be buffered and dechunked only when
 allowed; trailers and `Expect: 100-continue` are rejected.
+The delegated grant must still be valid before a new credential operation or
+origin request starts. A response already in progress may finish after expiry.
+Service supplied policy versions are stored and logged only as SHA-256 digests;
+this keeps a mistakenly reflected lease out of logs while preserving a stable
+correlation value. Error logs omit Host values until request parsing has
+validated them.
 
 HTTP/1 connections are pooled separately for each token. Connections used for
 authenticated requests are not returned to the pool. Within one inspected

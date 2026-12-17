@@ -317,6 +317,8 @@ async fn process_downstream_request(
         crate::metrics::record_authentication(if busy { "busy" } else { "denied" });
         let status = if busy {
             http::StatusCode::SERVICE_UNAVAILABLE
+        } else if session.is_relay() {
+            http::StatusCode::FORBIDDEN
         } else {
             http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
         };
@@ -325,7 +327,7 @@ async fn process_downstream_request(
             &mut respond,
             status,
             "proxy authentication failed",
-            if busy {
+            if busy || session.is_relay() {
                 None
             } else {
                 Some(challenges.as_slice())
@@ -462,8 +464,6 @@ impl DownstreamRequestCtx {
         let peer = self.peer;
         let snapshot = self.snapshot.clone();
         let parsed_for_policy = self.meta.parsed.clone();
-        let authorization = self.authorization.clone();
-        let authorization_token = inspected.client_session.authorization_token();
         let mut handler = Http2RequestHandler {
             ctx: self,
             upstream,
@@ -472,9 +472,7 @@ impl DownstreamRequestCtx {
             peer,
             &parsed_for_policy,
             &snapshot,
-            authorization
-                .as_deref()
-                .map(|authorization| (authorization, authorization_token.as_ref())),
+            &inspected.client_session,
             handler.ctx.request_deadline.instant(),
             target_log,
             PolicyLogConfig::http1(),
@@ -650,7 +648,10 @@ impl Http2RequestHandler {
                 .as_ref()
                 .expect("credential decision requires authorization services")
                 .prepare_headers(
-                    credential,
+                    decision
+                        .authorization
+                        .as_ref()
+                        .expect("credential decision"),
                     &mut finalized,
                     self.ctx.peer,
                     self.ctx.max_request_header_bytes,
@@ -663,6 +664,10 @@ impl Http2RequestHandler {
             };
             return forward_finalized_request_to_upstream(
                 checkout,
+                decision
+                    .authorization
+                    .as_ref()
+                    .map(|authorization| authorization.policy.as_ref()),
                 finalized,
                 &mut self.ctx.respond,
                 self.ctx.request_body_timeout,
@@ -680,6 +685,10 @@ impl Http2RequestHandler {
         };
         forward_request_to_upstream(
             checkout,
+            decision
+                .authorization
+                .as_ref()
+                .map(|authorization| authorization.policy.as_ref()),
             forward_meta,
             &mut self.ctx.body,
             &mut self.ctx.respond,

@@ -221,6 +221,9 @@ pub(crate) fn sanitize_request_trailer_lines(lines: &[String]) -> Result<Vec<Vec
     let mut sanitized = Vec::with_capacity(lines.len());
     for line in lines {
         let (name, value) = parse_header_line(line)?;
+        if name.eq_ignore_ascii_case("proxy-authorization") {
+            anyhow::bail!("request trailers must not include Proxy-Authorization");
+        }
         if name.eq_ignore_ascii_case("expect") {
             anyhow::bail!("request trailers must not include Expect");
         }
@@ -275,6 +278,9 @@ pub(crate) fn sanitize_request_trailer_map(
             "request trailer section exceeds configured limit"
         );
 
+        if name_str.eq_ignore_ascii_case("proxy-authorization") {
+            anyhow::bail!("request trailers must not include Proxy-Authorization");
+        }
         if name_str.eq_ignore_ascii_case("expect") {
             anyhow::bail!("request trailers must not include Expect");
         }
@@ -564,6 +570,19 @@ mod tests {
                 b"X_Custom_Header: keep_me\r\n".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn proxy_credentials_cannot_be_supplied_in_trailers() {
+        assert!(
+            sanitize_request_trailer_lines(&["Proxy-Authorization: Basic abc".into()]).is_err()
+        );
+        let mut trailers = HeaderMap::new();
+        trailers.insert(
+            "proxy-authorization",
+            HeaderValue::from_static("ExfilGuard token"),
+        );
+        assert!(sanitize_request_trailer_map(&trailers, 1024).is_err());
     }
 
     #[test]

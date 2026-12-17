@@ -1,4 +1,8 @@
-use std::{fmt, net::IpAddr, sync::Arc};
+use std::{
+    fmt,
+    net::IpAddr,
+    sync::{Arc, OnceLock},
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use parking_lot::Mutex;
@@ -75,16 +79,31 @@ impl PasswordVerifier {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseSource {
+    Header,
+    Relay,
+}
+
+pub(crate) struct Lease {
+    pub(crate) token: Arc<AuthorizationToken>,
+    pub(crate) service: Arc<crate::authorization::AuthorizationService>,
+    source: LeaseSource,
+}
+
+impl Lease {
+    pub(crate) fn is_relay(&self) -> bool {
+        self.source == LeaseSource::Relay
+    }
+}
+
 enum Credentials {
     Anonymous,
     Password {
         fingerprint: blake3::Hash,
         hash: PasswordHash,
     },
-    Lease {
-        token: Arc<AuthorizationToken>,
-        service: Arc<str>,
-    },
+    Lease(Lease),
 }
 
 struct Binding {
@@ -95,7 +114,7 @@ struct Binding {
 }
 
 pub(crate) struct ConnectionSession {
-    binding: Mutex<Option<Binding>>,
+    binding: OnceLock<Binding>,
     pending: Mutex<Option<(OwnedSemaphorePermit, crate::metrics::MetricGuard)>>,
 }
 
@@ -110,7 +129,7 @@ impl fmt::Debug for ConnectionSession {
 impl ConnectionSession {
     pub(crate) fn new(pending: Option<OwnedSemaphorePermit>) -> Arc<Self> {
         Arc::new(Self {
-            binding: Mutex::new(None),
+            binding: OnceLock::new(),
             pending: Mutex::new(
                 pending.map(|permit| (permit, crate::metrics::track_authentication_pending())),
             ),
@@ -118,46 +137,36 @@ impl ConnectionSession {
     }
 
     pub(crate) fn client_name(&self) -> Option<Arc<str>> {
-        self.binding
-            .lock()
-            .as_ref()
-            .map(|binding| binding.name.clone())
+        self.binding.get().map(|binding| binding.name.clone())
     }
 
     pub(crate) fn target_log(&self, app: &AppContext) -> crate::proxy::request::TargetLog {
         use crate::proxy::request::TargetLog;
-        if let Some(Binding {
-            credentials: Credentials::Lease { service, .. },
-            ..
-        }) = self.binding.lock().as_ref()
-            && app
-                .authorization
-                .as_ref()
-                .and_then(|services| services.service(service))
-                .is_none_or(|service| service.contextual())
+        if self
+            .lease()
+            .is_some_and(|lease| lease.is_relay() || lease.service.contextual())
         {
-            return TargetLog::Hidden;
-        }
-        if app.settings.log_queries {
+            TargetLog::Hidden
+        } else if app.settings.log_queries {
             TargetLog::WithQuery
         } else {
             TargetLog::Path
         }
     }
 
-    pub(crate) fn authorization_token(&self) -> Option<Arc<AuthorizationToken>> {
-        self.binding
-            .lock()
-            .as_ref()
-            .and_then(|binding| match &binding.credentials {
-                Credentials::Lease { token, .. } => Some(token.clone()),
-                _ => None,
-            })
+    pub(crate) fn is_relay(&self) -> bool {
+        self.lease().is_some_and(|lease| lease.is_relay())
+    }
+
+    pub(crate) fn lease(&self) -> Option<&Lease> {
+        match &self.binding.get()?.credentials {
+            Credentials::Lease(lease) => Some(lease),
+            _ => None,
+        }
     }
 
     pub(crate) fn valid(&self, snapshot: &PolicySnapshot, peer: IpAddr) -> bool {
-        let binding = self.binding.lock();
-        let Some(binding) = binding.as_ref() else {
+        let Some(binding) = self.binding.get() else {
             return true;
         };
         let Some(client) = snapshot
@@ -168,8 +177,8 @@ impl ConnectionSession {
         };
         match &binding.credentials {
             Credentials::Password { hash, .. } => client.password_hash.as_ref() == Some(hash),
-            Credentials::Lease { service, .. } => {
-                client.authorization_service.as_ref() == Some(service)
+            Credentials::Lease(lease) => {
+                client.authorization_service.as_ref() == Some(lease.service.name())
                     && snapshot
                         .resolve_lease_client(peer)
                         .is_some_and(|current| current.name == binding.name)
@@ -197,12 +206,16 @@ impl ConnectionSession {
             crate::metrics::record_downstream_connection_rejection(&client.name);
             return Err(AuthenticationError::Busy);
         };
-        *self.binding.lock() = Some(Binding {
-            name: client.name.clone(),
-            credentials,
-            _permit: permit,
-            _metric: crate::metrics::track_downstream_connection_for_client(client.name.clone()),
-        });
+        self.binding
+            .set(Binding {
+                name: client.name.clone(),
+                credentials,
+                _permit: permit,
+                _metric: crate::metrics::track_downstream_connection_for_client(
+                    client.name.clone(),
+                ),
+            })
+            .map_err(|_| AuthenticationError::Denied)?;
         self.pending.lock().take();
         Ok(())
     }
@@ -213,6 +226,48 @@ impl ConnectionSession {
         app: &AppContext,
     ) -> Result<(), AuthenticationError> {
         self.bind(client, Credentials::Anonymous, app)
+    }
+
+    pub(crate) fn bind_relay(
+        &self,
+        peer: IpAddr,
+        token: Arc<AuthorizationToken>,
+        app: &AppContext,
+    ) -> Result<(), AuthenticationError> {
+        self.bind_lease(
+            &app.policies.snapshot(),
+            peer,
+            token,
+            LeaseSource::Relay,
+            app,
+        )
+    }
+
+    fn bind_lease(
+        &self,
+        snapshot: &PolicySnapshot,
+        peer: IpAddr,
+        token: Arc<AuthorizationToken>,
+        source: LeaseSource,
+        app: &AppContext,
+    ) -> Result<(), AuthenticationError> {
+        let client = snapshot
+            .resolve_lease_client(peer)
+            .ok_or(AuthenticationError::Denied)?;
+        let service = client
+            .authorization_service
+            .as_deref()
+            .and_then(|name| app.authorization.as_ref()?.service(name))
+            .ok_or(AuthenticationError::Denied)?;
+        self.bind(
+            client,
+            Credentials::Lease(Lease {
+                token,
+                service,
+                source,
+            }),
+            app,
+        )
     }
 
     pub(crate) async fn authenticate(
@@ -227,31 +282,29 @@ impl ConnectionSession {
         if values.next().is_some() || !self.valid(snapshot, peer) {
             return Err(AuthenticationError::Denied);
         }
-        {
-            let binding = self.binding.lock();
-            if let Some(binding) = binding.as_ref() {
-                let Some(value) = presented else {
-                    return Ok(());
-                };
-                return match &binding.credentials {
-                    Credentials::Anonymous => Err(AuthenticationError::Denied),
-                    Credentials::Password { fingerprint, .. } => {
-                        let basic = parse_basic(value)?;
-                        if app.password_verifier.fingerprint(basic.as_bytes()) == *fingerprint {
-                            Ok(())
-                        } else {
-                            Err(AuthenticationError::Denied)
-                        }
+        if let Some(binding) = self.binding.get() {
+            let Some(value) = presented else {
+                return Ok(());
+            };
+            return match &binding.credentials {
+                Credentials::Anonymous => Err(AuthenticationError::Denied),
+                Credentials::Password { fingerprint, .. } => {
+                    let basic = parse_basic(value)?;
+                    if app.password_verifier.fingerprint(basic.as_bytes()) == *fingerprint {
+                        Ok(())
+                    } else {
+                        Err(AuthenticationError::Denied)
                     }
-                    Credentials::Lease { token, .. } => app
-                        .authorization
-                        .as_ref()
-                        .ok_or(AuthenticationError::Denied)?
-                        .bind_token([value].into_iter(), Some(token))
-                        .map(|_| ())
-                        .map_err(|_| AuthenticationError::Denied),
-                };
-            }
+                }
+                Credentials::Lease(lease) if lease.is_relay() => Err(AuthenticationError::Denied),
+                Credentials::Lease(lease) => app
+                    .authorization
+                    .as_ref()
+                    .ok_or(AuthenticationError::Denied)?
+                    .bind_token([value].into_iter(), Some(&lease.token))
+                    .map(|_| ())
+                    .map_err(|_| AuthenticationError::Denied),
+            };
         }
         let Some(value) = presented else {
             let client = snapshot
@@ -261,7 +314,7 @@ impl ConnectionSession {
         };
         let scheme = value.split(|byte| *byte == b' ').next().unwrap_or_default();
         if scheme.eq_ignore_ascii_case(b"Basic") {
-            if app.proxy_tls.is_none() {
+            if app.listener_tls.proxy.is_none() {
                 return Err(AuthenticationError::Denied);
             }
             let basic = parse_basic(value)?;
@@ -296,23 +349,13 @@ impl ConnectionSession {
             );
         }
         if scheme.eq_ignore_ascii_case(b"ExfilGuard") {
-            let client = snapshot
-                .resolve_lease_client(peer)
-                .ok_or(AuthenticationError::Denied)?;
             let token = app
                 .authorization
                 .as_ref()
                 .ok_or(AuthenticationError::Denied)?
                 .bind_token([value].into_iter(), None)
                 .map_err(|_| AuthenticationError::Denied)?;
-            return self.bind(
-                client,
-                Credentials::Lease {
-                    token,
-                    service: client.authorization_service.clone().expect("lease client"),
-                },
-                app,
-            );
+            return self.bind_lease(snapshot, peer, token, LeaseSource::Header, app);
         }
         Err(AuthenticationError::Denied)
     }

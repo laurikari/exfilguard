@@ -2,6 +2,7 @@ pub(crate) mod admission;
 pub mod allow_log;
 pub mod cache;
 pub mod connect;
+mod downstream;
 pub mod forward_error;
 pub mod forward_limits;
 pub mod headers;
@@ -53,7 +54,7 @@ pub struct AppContext {
     pub tls: Arc<TlsContext>,
     pub cache: Option<Arc<cache::HttpCache>>,
     pub(crate) authorization: Option<Arc<AuthorizationServices>>,
-    pub(crate) proxy_tls: Option<Arc<crate::tls::proxy::ProxyTls>>,
+    pub(crate) listener_tls: crate::tls::proxy::ListenerTls,
     pub(crate) password_verifier: Arc<crate::authentication::PasswordVerifier>,
     client_connections: Arc<admission::ClientConnectionLimiter>,
     pub(crate) http2_windows: Arc<http2::window::Budget>,
@@ -71,10 +72,7 @@ impl AppContext {
         settings.validate()?;
         settings.load_runtime_config()?;
         let vault = crate::build_vault_client(settings.vault.as_ref())?;
-        let proxy_tls = match &settings.proxy_tls {
-            Some(source) => Some(crate::tls::proxy::ProxyTls::new(source, vault.clone()).await?),
-            None => None,
-        };
+        let listener_tls = crate::tls::proxy::ListenerTls::load(&settings, vault.clone()).await?;
         let authorization = if let Some(authorization) = &settings.authorization {
             Some(Arc::new(
                 AuthorizationServices::new(authorization, vault).await?,
@@ -88,7 +86,7 @@ impl AppContext {
             tls,
             cache,
             authorization,
-            proxy_tls,
+            listener_tls,
         ))
     }
 
@@ -98,7 +96,7 @@ impl AppContext {
         tls: Arc<TlsContext>,
         cache: Option<Arc<cache::HttpCache>>,
         authorization: Option<Arc<AuthorizationServices>>,
-        proxy_tls: Option<Arc<crate::tls::proxy::ProxyTls>>,
+        listener_tls: crate::tls::proxy::ListenerTls,
     ) -> Self {
         let proxy_protocol_pending_connections = Arc::new(Semaphore::new(
             settings.proxy_protocol_max_pending_connections,
@@ -115,7 +113,7 @@ impl AppContext {
             tls,
             cache,
             authorization,
-            proxy_tls,
+            listener_tls,
             client_connections: Arc::new(admission::ClientConnectionLimiter::default()),
             proxy_protocol_pending_connections,
             upstream_resolver,

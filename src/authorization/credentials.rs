@@ -12,7 +12,7 @@ use zeroize::Zeroizing;
 
 use super::config::AuthorizationServiceSettings;
 use super::finalized::FinalizedRequestV1;
-use super::policy::CredentialAuthorization;
+use super::policy::DelegatedAuthorization;
 use super::service::{AuthorizationHttpClient, read_bounded_response};
 
 pub(super) struct CredentialPreparerClient {
@@ -42,20 +42,24 @@ impl CredentialPreparerClient {
         &self,
         audience: &str,
         source_ip: IpAddr,
-        authorization: &CredentialAuthorization,
+        authorization: &DelegatedAuthorization,
         request: &mut FinalizedRequestV1,
         max_protected_headers: usize,
         max_header_bytes: usize,
     ) -> Result<()> {
+        let credential = authorization
+            .credential
+            .as_deref()
+            .expect("credential decision");
         ensure!(
-            authorization.protected_headers.len() <= max_protected_headers,
+            credential.protected_headers.len() <= max_protected_headers,
             "credential decision exceeds the protected-header count limit"
         );
         let nonce = Uuid::new_v4().to_string();
         let fingerprint = request.fingerprint();
         let wire_request = CredentialRequest {
             authorization_token: authorization.token.token(),
-            credential_reference: &authorization.credential_reference,
+            credential_reference: &credential.credential_reference,
             audience,
             source_ip,
             request_nonce: &nonce,
@@ -70,6 +74,7 @@ impl CredentialPreparerClient {
                     .acquire()
                     .await
                     .context("authorization-service concurrency limiter closed")?;
+                authorization.policy.check_expiry()?;
                 let request_body = serialize_json_exact(&wire_request)
                     .context("credential request could not be serialized")?;
                 let client = self.client.current().await?;

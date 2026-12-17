@@ -419,6 +419,7 @@ impl ForwardOutcome {
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_request_to_upstream(
     checkout: UpstreamCheckout,
+    policy: Option<&crate::authorization::ResolvedAuthorizationPolicy>,
     meta: SanitizedRequest,
     body: &mut Body,
     respond: &mut SendResponse<Bytes>,
@@ -458,6 +459,9 @@ pub(super) async fn forward_request_to_upstream(
         .body(())
         .map_err(|err| anyhow!("failed to build upstream HTTP/2 request: {err}"))?;
 
+    if let Some(policy) = policy {
+        policy.check_expiry()?;
+    }
     let end_of_stream = body.is_end_stream();
     let (response_fut, mut send_stream, upstream_request_instant) =
         open_upstream_stream(sender.as_ref(), request, end_of_stream, request_deadline).await?;
@@ -577,6 +581,7 @@ pub(super) async fn forward_request_to_upstream(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn forward_finalized_request_to_upstream(
     checkout: UpstreamCheckout,
+    policy: Option<&crate::authorization::ResolvedAuthorizationPolicy>,
     finalized: FinalizedRequestV1,
     respond: &mut SendResponse<Bytes>,
     request_body_timeout: Duration,
@@ -593,6 +598,9 @@ pub(super) async fn forward_finalized_request_to_upstream(
     let client_body_bytes = finalized.client_body_wire_bytes();
     let (request, body) = finalized.into_http2_parts()?;
     let end_of_stream = body.is_none();
+    if let Some(policy) = policy {
+        policy.check_expiry()?;
+    }
     let (response_fut, mut send_stream, upstream_request_instant) = open_upstream_stream(
         checkout.sender.as_ref(),
         request,

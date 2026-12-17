@@ -8,6 +8,7 @@ use tracing::warn;
 use crate::config::Scheme;
 use crate::io_util::PrefixedIo;
 use crate::logging::AccessLogBuilder;
+use crate::proxy::downstream::Downstream;
 use crate::proxy::relay::{RelayIdleTimeout, relay_counted};
 
 use crate::proxy::AppContext;
@@ -36,7 +37,7 @@ pub(super) async fn serve_http_loop<S>(
     connection: HttpConnection,
 ) -> Result<LoopOutcome<S>>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: Downstream,
 {
     let (client_session, binding, flow_context, fallback_scheme) = match &connection {
         HttpConnection::Proxy(session) => (session, None, None, Scheme::Http),
@@ -131,12 +132,14 @@ where
                 reader.get_mut(),
                 if busy {
                     StatusCode::SERVICE_UNAVAILABLE
+                } else if client_session.is_relay() {
+                    StatusCode::FORBIDDEN
                 } else {
                     StatusCode::PROXY_AUTHENTICATION_REQUIRED
                 },
                 None,
                 b"proxy authentication failed\r\n",
-                if busy || challenge.is_empty() {
+                if busy || client_session.is_relay() || challenge.is_empty() {
                     None
                 } else {
                     Some(challenge.as_slice())
@@ -147,7 +150,7 @@ where
                 AccessLogBuilder::new(peer)
                     .method(method.as_str())
                     .scheme(scheme_name(fallback_scheme))
-                    .host(headers.host().unwrap_or(""))
+                    .host("")
                     .path("")
                     .decision("DENY")
                     .error_reason(if busy {
@@ -174,7 +177,7 @@ where
                 let mut log = AccessLogBuilder::new(peer)
                     .method(method.as_str())
                     .scheme(scheme_name(scheme))
-                    .host(headers.host().unwrap_or(""))
+                    .host("")
                     .path(client_session.target_log(app).render(&target))
                     .apply_flow_context(flow_context, method.as_str())
                     .decision("ERROR")

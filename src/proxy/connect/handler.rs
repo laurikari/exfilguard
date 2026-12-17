@@ -5,6 +5,7 @@ use http::{Method, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tracing::warn;
 
+use crate::proxy::downstream::Downstream;
 use crate::{
     config::Scheme,
     logging::AccessLogBuilder,
@@ -31,7 +32,7 @@ pub(crate) struct ConnectRequest<S> {
     pub client_session: std::sync::Arc<crate::authentication::ConnectionSession>,
 }
 
-pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub(crate) async fn handle_connect<S: Downstream>(
     request: ConnectRequest<S>,
     app: &AppContext,
 ) -> Result<()> {
@@ -83,14 +84,11 @@ pub(crate) async fn handle_connect<S: AsyncRead + AsyncWrite + Unpin + Send + 's
         client_name: client_session.client_name(),
     };
 
-    let authorization_token = client_session.authorization_token();
     let action = request_pipeline::process_request(
         peer,
         &parsed_request,
         &snapshot,
-        app.authorization
-            .as_deref()
-            .map(|services| (services, authorization_token.as_ref())),
+        &client_session,
         None,
         client_session.target_log(app),
         PolicyLogConfig::connect_tunnel(),
@@ -140,13 +138,11 @@ struct ConnectRequestHandler<'a, S> {
 }
 
 #[async_trait]
-impl<'req, S: AsyncRead + AsyncWrite + Unpin + Send + 'static> RequestHandler<'req>
-    for ConnectRequestHandler<'_, S>
-{
+impl<'req, S: Downstream> RequestHandler<'req> for ConnectRequestHandler<'_, S> {
     type Output = ConnectAction<'req>;
 
     async fn wait_for_disconnect(&mut self) {
-        request_pipeline::wait_for_http1_disconnect(self.stream).await;
+        crate::proxy::downstream::wait_for_http1_disconnect(self.stream).await;
     }
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {

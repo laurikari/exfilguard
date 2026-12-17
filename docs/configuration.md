@@ -54,8 +54,9 @@ These settings are required.
 !!! note
     ExfilGuard reads `exfilguard.toml` and `config.d/*.toml` only at startup.
     `SIGHUP` reloads client and policy data from the configured `clients`,
-    `clients_dir`, `policies`, and `policies_dir` paths, and the proxy server
-    certificate when `proxy_tls.source = "files"`. If you change fields
+    `clients_dir`, `policies`, and `policies_dir` paths. It also reloads the relay
+    certificates, key and trust roots, and the proxy server certificate and key
+    when `proxy_tls.source = "files"`. If you change fields
     in `exfilguard.toml` itself, including `listen`, metrics, cache, TLS,
     logging, and timeout settings, restart the server.
 
@@ -139,6 +140,65 @@ require a restart.
 
 Metrics include `proxy_tls_certificate_not_after_timestamp_seconds` and
 `proxy_tls_vault_renewal_attempts_total{result,reason}`.
+
+## Trusted relay listener
+
+Use a separate mutual TLS socket when a trusted relay holds the lease on
+behalf of a stock HTTP proxy client. The ordinary `listen` socket keeps its
+existing authentication and TLS settings. Restrict network access to both
+sockets. Only trusted relays should be able to reach the relay address.
+
+```toml
+[relay]
+listen = "192.0.2.10:8443"
+cert = "/etc/exfilguard/relay-server.pem"
+key = "/etc/exfilguard/relay-server.key"
+client_ca_cert = "/etc/exfilguard/relay-client-ca.pem"
+```
+
+Use a dedicated client CA. Any client with a valid certificate under these
+roots is trusted to present leases. The server certificate and key follow
+the proxy TLS file rules above. Use a PEM bundle of trusted CA certificates
+for `client_ca_cert`. SIGHUP reloads all three files together for new
+connections. A failed reload keeps the last working set. Existing connections
+keep their original TLS identity.
+
+Configure [delegated authorization](#delegated-authorization) for the TCP
+peer address of the relay. The relay listener always uses that address for
+client selection and `source_ip`, regardless of PROXY protocol settings on
+the ordinary socket. The service distinguishes workloads by token. For
+destination approval set `policy_mode = "destination"` on the service.
+
+### Relay wire format
+
+1. Open a new TLS connection for each downstream proxy connection. Verify
+   the server certificate and hostname and present the relay client certificate.
+2. Inside TLS send an unsigned 16-bit big-endian byte count, then exactly
+   that many ASCII token bytes. Use the same nonempty unpadded base64url
+   alphabet as the header token. Omit the `ExfilGuard ` prefix. The maximum
+   length is `min(65535, authorization.max_token_header_size - 11)`, allowing
+   for that prefix (1013 token bytes by default).
+3. Immediately relay the client's HTTP/1.1 proxy stream in both directions.
+   There is no delimiter or acknowledgement. For example, the token `abc`
+   followed by a GET starts with hex `00 03 61 62 63 47 45 54 20`. Forward
+   client disconnects promptly and never multiplex different leases onto one
+   connection. Close the TCP connection when abandoning a pending approval;
+   a TLS write-side `close_notify` alone can leave a buffered request pending.
+
+`tls_handshake_timeout` bounds TLS setup. A single `request_header_timeout`
+bounds the complete lease frame. Pending setup counts against
+`authentication.max_pending_connections`. An invalid frame or unmatched
+source closes the connection before HTTP. A valid frame binds the lease
+and reserves a client connection slot. The first delegated lookup validates
+the token, audience, source constraints and expiry. There is no extra service
+call at bind time. Normal cache expiry and policy reload checks still apply.
+
+The relay socket never selects an anonymous client. A client-supplied
+`Proxy-Authorization` header, even with the same token, is refused with 403
+without a credential challenge. This also applies inside inspected HTTPS.
+Requests using the relay omit paths and queries from proxy logs.
+All listeners reject `Proxy-Authorization` in HTTP trailers. With a streaming
+upload the proxy can only detect invalid trailers after receiving the body.
 
 ## Private Upstream Exceptions
 
@@ -720,7 +780,7 @@ queries unrestricted. An optional `query_present = false` on the
 `query_present = true` requires a present query, including an empty one.
 A query suffix and `query_present = false` cannot be combined.
 
-The first request from a client that uses delegated authorization must contain
+On the ordinary listener, the first request using delegated authorization must contain
 `Proxy-Authorization: ExfilGuard <base64url-token>`. ExfilGuard keeps that token with the
 connection. Later requests may omit it but cannot replace it. For inspected HTTPS, the outer
 `CONNECT` carries the token and all decrypted requests use it. Raw CONNECT tunnels are denied

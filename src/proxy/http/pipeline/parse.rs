@@ -1,10 +1,11 @@
 use anyhow::{Result, anyhow};
 use http::StatusCode;
 use std::net::SocketAddr;
-use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::io::BufReader;
 use tracing::warn;
 
 use crate::logging::AccessLogBuilder;
+use crate::proxy::downstream::Downstream;
 use crate::proxy::{
     AppContext,
     forward_error::MisdirectedRequest,
@@ -30,7 +31,7 @@ pub(in crate::proxy::http) async fn handle_non_connect<S>(
     flow_context: Option<&RequestFlowContext>,
 ) -> Result<ClientDisposition>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: Downstream,
 {
     let total_request_bytes = ctx.total_request_bytes();
     let RequestContext {
@@ -70,7 +71,7 @@ where
                 AccessLogBuilder::new(peer)
                     .method(method.as_str())
                     .scheme(scheme_name(fallback_scheme))
-                    .host(headers.host().unwrap_or(""))
+                    .host("")
                     .path(logged_target.clone())
                     .decision("ERROR"),
             )
@@ -102,7 +103,7 @@ where
             AccessLogBuilder::new(peer)
                 .method(method.as_str())
                 .scheme(scheme_name(fallback_scheme))
-                .host(headers.host().unwrap_or(""))
+                .host("")
                 .path(logged_target.clone())
                 .decision("DENY"),
         )
@@ -162,7 +163,7 @@ where
                 AccessLogBuilder::new(peer)
                     .method(method.as_str())
                     .scheme(scheme_name(fallback_scheme))
-                    .host(headers.host().unwrap_or(""))
+                    .host("")
                     .path(logged_target)
                     .apply_flow_context(flow_context, method.as_str())
                     .decision("ERROR")
@@ -177,7 +178,6 @@ where
         parsed.scheme = crate::config::Scheme::Wss;
     }
     parsed.client_name = client_session.client_name();
-    let authorization_token = client_session.authorization_token();
     let log_tracker = AllowLogTracker::new(total_request_bytes, start);
     let mut handler = Http1RequestHandler {
         transport: &transport,
@@ -198,9 +198,7 @@ where
         peer,
         &parsed,
         &snapshot,
-        app.authorization
-            .as_deref()
-            .map(|authorization| (authorization, authorization_token.as_ref())),
+        client_session,
         request_deadline.instant(),
         target_log,
         PolicyLogConfig::http1(),

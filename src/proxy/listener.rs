@@ -12,6 +12,7 @@ use tokio::{
 use tracing::{debug, error, info, warn};
 
 use super::{AppContext, http};
+use crate::proxy::downstream::Downstream;
 use crate::settings::ProxyProtocolMode;
 
 const MAX_PROXY_LINE_LENGTH: usize = 256;
@@ -21,13 +22,44 @@ const PROXY_V2_SIGNATURE: [u8; 12] = [
 ];
 
 pub async fn start_listener(app: AppContext) -> Result<()> {
-    let bind_addr = app.settings.listen;
-    let listener = TcpListener::bind(bind_addr)
-        .await
-        .with_context(|| format!("failed to bind listener on {}", bind_addr))?;
-    let local_addr = listener.local_addr().unwrap_or(bind_addr);
-    info!(address = %local_addr, tls = app.proxy_tls.is_some(), "proxy listener started");
+    let proxy = bind(app.settings.listen).await?;
+    if let Some(settings) = &app.settings.relay {
+        let relay = bind(settings.listen).await?;
+        tokio::try_join!(
+            accept_connections(proxy, app.clone(), Listener::Proxy),
+            accept_connections(relay, app, Listener::Relay),
+        )?;
+        Ok(())
+    } else {
+        accept_connections(proxy, app, Listener::Proxy).await
+    }
+}
 
+async fn bind(addr: SocketAddr) -> Result<TcpListener> {
+    TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind listener on {addr}"))
+}
+
+#[derive(Clone, Copy)]
+enum Listener {
+    Proxy,
+    Relay,
+}
+
+enum Admission {
+    Proxy(Option<ProxyProtocolPendingGuard>),
+    Relay(OwnedSemaphorePermit),
+}
+
+async fn accept_connections(listener: TcpListener, app: AppContext, kind: Listener) -> Result<()> {
+    let local_addr = listener.local_addr()?;
+    match kind {
+        Listener::Proxy => {
+            info!(address = %local_addr, tls = app.listener_tls.proxy.is_some(), "proxy listener started")
+        }
+        Listener::Relay => info!(address = %local_addr, "mutual TLS relay listener started"),
+    }
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -43,41 +75,25 @@ pub async fn start_listener(app: AppContext) -> Result<()> {
         if let Err(err) = stream.set_nodelay(true) {
             debug!(peer = %peer_addr, error = %err, "failed to set TCP_NODELAY on downstream stream");
         }
-        let proxy_protocol_pending_guard = match acquire_proxy_protocol_pending_guard(
-            &app, peer_addr,
-        ) {
-            ProxyProtocolPendingAdmission::NotRequired => None,
-            ProxyProtocolPendingAdmission::Admitted(guard) => Some(guard),
-            ProxyProtocolPendingAdmission::Full => {
-                crate::metrics::record_proxy_protocol_pending_connection_rejection();
-                warn!(
-                    peer = %peer_addr,
-                    max_pending_connections = app.settings.proxy_protocol_max_pending_connections,
-                    "rejecting connection at PROXY protocol pending limit"
-                );
-                continue;
-            }
+        let Some(admission) = kind.admit(&app, peer_addr) else {
+            continue;
         };
         let connection_app = app.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_connection(
-                stream,
-                peer_addr,
-                connection_app,
-                proxy_protocol_pending_guard,
-            )
-            .await
-            {
+            let _guard = crate::metrics::track_downstream_connection();
+            let result = match admission {
+                Admission::Proxy(guard) => {
+                    handle_connection(stream, peer_addr, connection_app, guard).await
+                }
+                Admission::Relay(permit) => {
+                    handle_relay(stream, peer_addr, connection_app, permit).await
+                }
+            };
+            if let Err(err) = result {
                 debug!(peer = %peer_addr, error = %err, "connection closed with error");
             }
         });
     }
-}
-
-enum ProxyProtocolPendingAdmission {
-    NotRequired,
-    Admitted(ProxyProtocolPendingGuard),
-    Full,
 }
 
 struct ProxyProtocolPendingGuard {
@@ -85,22 +101,36 @@ struct ProxyProtocolPendingGuard {
     _metric: crate::metrics::MetricGuard,
 }
 
-fn acquire_proxy_protocol_pending_guard(
-    app: &AppContext,
-    peer: SocketAddr,
-) -> ProxyProtocolPendingAdmission {
-    if app.settings.proxy_protocol == ProxyProtocolMode::Off
-        || !app.settings.proxy_protocol_allows_peer(peer.ip())
-    {
-        return ProxyProtocolPendingAdmission::NotRequired;
+impl Listener {
+    // Limit incomplete handshakes before spawning a handler. Only the ordinary
+    // listener can accept PROXY protocol metadata.
+    fn admit(self, app: &AppContext, peer: SocketAddr) -> Option<Admission> {
+        if matches!(self, Self::Relay) {
+            let Some(permit) = app.password_verifier.pending() else {
+                crate::metrics::record_authentication("busy");
+                return None;
+            };
+            return Some(Admission::Relay(permit));
+        }
+        if app.settings.proxy_protocol == ProxyProtocolMode::Off
+            || !app.settings.proxy_protocol_allows_peer(peer.ip())
+        {
+            return Some(Admission::Proxy(None));
+        }
+        let Some(permit) = app.try_acquire_proxy_protocol_pending() else {
+            crate::metrics::record_proxy_protocol_pending_connection_rejection();
+            warn!(
+                peer = %peer,
+                max_pending_connections = app.settings.proxy_protocol_max_pending_connections,
+                "rejecting connection at PROXY protocol pending limit"
+            );
+            return None;
+        };
+        Some(Admission::Proxy(Some(ProxyProtocolPendingGuard {
+            _permit: permit,
+            _metric: crate::metrics::track_proxy_protocol_pending_connection(),
+        })))
     }
-    let Some(permit) = app.try_acquire_proxy_protocol_pending() else {
-        return ProxyProtocolPendingAdmission::Full;
-    };
-    ProxyProtocolPendingAdmission::Admitted(ProxyProtocolPendingGuard {
-        _permit: permit,
-        _metric: crate::metrics::track_proxy_protocol_pending_connection(),
-    })
 }
 
 async fn handle_connection(
@@ -109,7 +139,6 @@ async fn handle_connection(
     app: AppContext,
     proxy_protocol_pending_guard: Option<ProxyProtocolPendingGuard>,
 ) -> Result<()> {
-    let _connection_guard = crate::metrics::track_downstream_connection();
     let original_peer = peer;
     let peer = match app.settings.proxy_protocol {
         ProxyProtocolMode::Off => peer,
@@ -198,31 +227,83 @@ async fn handle_connection(
     }
     drop(snapshot);
     drop(proxy_protocol_pending_guard);
+    if let Some(tls) = &app.listener_tls.proxy {
+        let stream = tls
+            .accept(stream, app.settings.tls_handshake_timeout())
+            .await?;
+        serve_session(stream, peer, app, session).await
+    } else {
+        serve_session(stream, peer, app, session).await
+    }
+}
+
+async fn handle_relay(
+    stream: TcpStream,
+    peer: SocketAddr,
+    app: AppContext,
+    permit: OwnedSemaphorePermit,
+) -> Result<()> {
+    let session = crate::authentication::ConnectionSession::new(Some(permit));
+    let tls = app
+        .listener_tls
+        .relay
+        .as_ref()
+        .context("missing relay TLS")?;
+    let settings = app
+        .settings
+        .authorization
+        .as_ref()
+        .context("missing relay authorization")?;
+    let mut stream = tls
+        .accept(stream, app.settings.tls_handshake_timeout())
+        .await?;
+    let token = timeout(
+        app.settings.request_header_timeout(),
+        crate::authorization::AuthorizationToken::read_lease(
+            &mut stream,
+            settings.max_token_header_size,
+        ),
+    )
+    .await
+    .context("relay lease timed out")??;
+    // The first policy lookup validates the lease and destination together.
+    if let Err(error) = session.bind_relay(peer.ip(), token, &app) {
+        use crate::authentication::AuthenticationError;
+        crate::metrics::record_authentication(match error {
+            AuthenticationError::Denied => "denied",
+            AuthenticationError::Busy => "busy",
+        });
+        return Ok(());
+    }
+    crate::metrics::record_authentication("success");
+    serve_session(stream, peer, app, session).await
+}
+
+async fn serve_session<S>(
+    stream: S,
+    peer: SocketAddr,
+    app: AppContext,
+    session: std::sync::Arc<crate::authentication::ConnectionSession>,
+) -> Result<()>
+where
+    S: Downstream,
+{
     let mut policies = app.policies.subscribe();
     let revoked = async {
-        while policies.changed().await.is_ok() {
+        loop {
             if !session.valid(&policies.borrow_and_update(), peer.ip()) {
                 info!(peer = %peer, client = ?session.client_name(), "closing connection after client configuration changed");
                 return;
             }
-        }
-        std::future::pending::<()>().await;
-    };
-    let serve = async {
-        match &app.proxy_tls {
-            Some(tls) => {
-                let stream = tls
-                    .accept(stream, app.settings.tls_handshake_timeout())
-                    .await?;
-                http::handle_http(stream, peer, app.clone(), session.clone()).await
+            if policies.changed().await.is_err() {
+                std::future::pending::<()>().await;
             }
-            None => http::handle_http(stream, peer, app.clone(), session.clone()).await,
         }
     };
     tokio::select! {
         biased;
         _ = revoked => Ok(()),
-        result = serve => result,
+        result = http::handle_http(stream, peer, app.clone(), session.clone()) => result,
     }
 }
 

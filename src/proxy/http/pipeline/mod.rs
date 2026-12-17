@@ -85,6 +85,7 @@ name = "allow"
         let settings = Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
             proxy_tls: None,
+            relay: None,
             authentication: Default::default(),
             proxy_protocol: ProxyProtocolMode::Off,
             proxy_protocol_allowed_cidrs: None,

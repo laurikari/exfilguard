@@ -22,3 +22,17 @@ impl Default for AuthenticationSettings {
         }
     }
 }
+
+#[cfg(feature = "fuzzing")]
+pub fn fuzz_lease(mut bytes: &[u8]) {
+    use crate::authorization::AuthorizationToken;
+
+    let _ = AuthorizationToken::parse(bytes, 1024);
+    let frame = bytes;
+    if let Ok(lease) = futures::executor::block_on(AuthorizationToken::read_lease(&mut bytes, 1024))
+    {
+        let len = usize::from(u16::from_be_bytes([frame[0], frame[1]]));
+        assert_eq!(lease.token().as_bytes(), &frame[2..2 + len]);
+        assert_eq!(bytes, &frame[2 + len..]);
+    }
+}

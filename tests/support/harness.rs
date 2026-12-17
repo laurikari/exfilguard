@@ -27,6 +27,7 @@ fn default_test_settings(listen: SocketAddr, dirs: &TestDirs) -> Settings {
     Settings {
         listen,
         proxy_tls: None,
+        relay: None,
         authentication: Default::default(),
         proxy_protocol: ProxyProtocolMode::Off,
         proxy_protocol_allowed_cidrs: None,

@@ -153,6 +153,7 @@ spelling. This restriction does not apply to requests without injected credentia
 An inactive response needs only `{"active": false}`. This version supports only an exact
 `source_ip` constraint; authenticated connection identities are not yet supported. `policy_version`
 is an identifier containing 1 to 128 visible ASCII bytes.
+ExfilGuard logs its SHA-256 digest as `authorization_policy_version_id`, not the supplied value.
 
 ## Authentication headers
 

@@ -160,15 +160,14 @@ where
             Ok(response) => response,
             Err(err) => {
                 connection.shutdown(timeouts.response_io).await;
-                if (authorization.is_none() || matches!(request.method, Method::GET | Method::HEAD))
-                    && should_retry_reused_connection(
-                        reused_existing,
-                        &request.method,
-                        req.body_plan,
-                        req.response_progress,
-                        &err,
-                    )
-                {
+                if should_retry_reused_connection(
+                    reused_existing,
+                    &request.method,
+                    authorization.is_some(),
+                    req.body_plan,
+                    req.response_progress,
+                    &err,
+                ) {
                     debug!(%upstream_addr, error = %err, "retrying request on a fresh upstream connection after stale keep-alive reuse");
                     continue;
                 }
@@ -276,7 +275,10 @@ where
     .map_err(crate::proxy::forward_error::credential_finalization_failed)?;
     authorization
         .prepare_headers(
-            credential,
+            req.decision
+                .authorization
+                .as_ref()
+                .expect("credential decision"),
             &mut finalized,
             peer,
             app.settings.max_request_header_size,
@@ -290,12 +292,13 @@ where
 fn should_retry_reused_connection(
     reused_existing: bool,
     method: &Method,
+    delegated: bool,
     body_plan: BodyPlan,
     response_progress: &ResponseProgress,
     err: &anyhow::Error,
 ) -> bool {
     if !reused_existing
-        || !is_standard_idempotent_method(method)
+        || !retryable_method(method, delegated)
         || !body_plan.is_definitely_empty()
         || response_progress.has_started()
         || err.downcast_ref::<InformationalResponseStarted>().is_some()
@@ -320,13 +323,13 @@ fn should_retry_reused_connection(
     })
 }
 
-fn is_standard_idempotent_method(method: &Method) -> bool {
-    method == Method::GET
-        || method == Method::HEAD
-        || method == Method::OPTIONS
-        || method == Method::TRACE
-        || method == Method::PUT
-        || method == Method::DELETE
+fn retryable_method(method: &Method, delegated: bool) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
+        || (!delegated
+            && matches!(
+                *method,
+                Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE
+            ))
 }
 
 #[cfg(test)]
@@ -335,6 +338,32 @@ mod tests {
     use crate::proxy::forward_error::UpstreamClosed;
     use crate::proxy::forward_limits::ResponseProgress;
     use http::Method;
+
+    #[test]
+    fn delegated_transport_retries_only_bodyless_reads() {
+        let stale = anyhow::Error::new(UpstreamClosed);
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::PUT,
+            Method::DELETE,
+            Method::POST,
+            Method::TRACE,
+            Method::OPTIONS,
+        ] {
+            assert_eq!(
+                should_retry_reused_connection(
+                    true,
+                    &method,
+                    true,
+                    BodyPlan::Empty,
+                    &ResponseProgress::default(),
+                    &stale
+                ),
+                matches!(method, Method::GET | Method::HEAD)
+            );
+        }
+    }
 
     #[test]
     fn retry_standard_idempotent_methods_on_reused_empty_stale_connections() {
@@ -352,6 +381,7 @@ mod tests {
                 should_retry_reused_connection(
                     true,
                     &method,
+                    false,
                     BodyPlan::Empty,
                     &ResponseProgress::default(),
                     &stale
@@ -375,6 +405,7 @@ mod tests {
                 !should_retry_reused_connection(
                     true,
                     &method,
+                    false,
                     BodyPlan::Empty,
                     &ResponseProgress::default(),
                     &stale
@@ -390,6 +421,7 @@ mod tests {
         assert!(!should_retry_reused_connection(
             false,
             &Method::GET,
+            false,
             BodyPlan::Empty,
             &ResponseProgress::default(),
             &stale
@@ -397,6 +429,7 @@ mod tests {
         assert!(!should_retry_reused_connection(
             true,
             &Method::GET,
+            false,
             BodyPlan::Fixed(1),
             &ResponseProgress::default(),
             &stale,
@@ -406,6 +439,7 @@ mod tests {
         assert!(!should_retry_reused_connection(
             true,
             &Method::GET,
+            false,
             BodyPlan::Empty,
             &ResponseProgress::default(),
             &unrelated,
@@ -420,6 +454,7 @@ mod tests {
         assert!(!should_retry_reused_connection(
             true,
             &Method::GET,
+            false,
             BodyPlan::Empty,
             &progress,
             &error,

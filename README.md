@@ -5,9 +5,11 @@ as an explicit proxy. ExfilGuard checks each request against the client's
 policy, logs the decision, and then either forwards or denies it.
 
 ExfilGuard can ask an authorization service whether to allow a request. The
-client supplies an authorization token, and the service can also provide
-authentication headers for an allowed request. This lets the client call an
-API without having its credential. See
+client can supply a token in a proxy header, or a
+[trusted relay](docs/configuration.md#trusted-relay-listener) can bind it once
+before HTTP begins. The service can approve a destination before DNS, check
+individual HTTP requests, and prepare authentication headers within local
+limits. Clients can use an API without having its credential. See
 [delegated authorization](docs/configuration.md#delegated-authorization).
 
 For HTTPS, ExfilGuard can either inspect traffic by terminating TLS with its
@@ -345,9 +347,10 @@ Run a target:
 cargo fuzz run http1_request_head
 ```
 
-`client_authentication` exercises Basic header decoding and password hash
-parsing. Its seeds are in `fuzz/seeds/client_authentication/`; it never performs
-password hash calculations.
+`client_authentication` exercises Basic and ExfilGuard header decoding, password
+hash parsing and length-prefixed relay leases. It checks that parsing a lease
+leaves subsequent bytes intact. Seeds live in `fuzz/seeds/client_authentication/`.
+The target skips password hash calculations.
 
 Stable regression seeds live under `fuzz/seeds/`. For example, run the chunked
 body target from its signed-extension and malformed-framing seeds with:

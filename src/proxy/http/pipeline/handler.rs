@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 
 use async_trait::async_trait;
 
+use crate::proxy::downstream::Downstream;
 use crate::proxy::{
     AppContext,
     allow_log::log_allow_success,
@@ -55,12 +56,12 @@ where
 #[async_trait]
 impl<'req, S> RequestHandler<'req> for Http1RequestHandler<'_, S>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: Downstream,
 {
     type Output = ClientDisposition;
 
     async fn wait_for_disconnect(&mut self) {
-        crate::proxy::request_pipeline::wait_for_http1_disconnect(self.reader).await;
+        crate::proxy::downstream::wait_for_http1_disconnect(self.reader).await;
     }
 
     async fn on_allow(&mut self, outcome: policy_eval::AllowOutcome<'req>) -> Result<Self::Output> {

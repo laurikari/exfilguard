@@ -412,12 +412,22 @@ where
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RelaySettings {
+    pub listen: SocketAddr,
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub client_ca_cert: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Settings {
     pub listen: SocketAddr,
     #[serde(default)]
     pub authentication: crate::authentication::AuthenticationSettings,
     #[serde(default)]
     pub proxy_tls: Option<ProxyTlsSettings>,
+    pub relay: Option<RelaySettings>,
     #[serde(default, deserialize_with = "deserialize_proxy_protocol_mode")]
     pub proxy_protocol: ProxyProtocolMode,
     #[serde(default)]
@@ -750,6 +760,11 @@ impl Settings {
             .unwrap_or_else(|| Path::new("."));
 
         self.ca.apply_base_dir(base_dir);
+        if let Some(relay) = &mut self.relay {
+            relay.cert = absolutize(&relay.cert, base_dir);
+            relay.key = absolutize(&relay.key, base_dir);
+            relay.client_ca_cert = absolutize(&relay.client_ca_cert, base_dir);
+        }
         if let Some(ProxyTlsSettings::Files { cert, key }) = &mut self.proxy_tls {
             *cert = absolutize(cert, base_dir);
             *key = absolutize(key, base_dir);
@@ -794,6 +809,20 @@ impl Settings {
             "authentication limits exceed supported semaphore capacity"
         );
         self.ca.validate()?;
+        if let Some(relay) = &self.relay {
+            ensure!(
+                relay.listen != self.listen,
+                "relay.listen must be separate from listen"
+            );
+            ensure!(
+                self.authorization.is_some(),
+                "[relay] requires [authorization]"
+            );
+            ensure!(
+                relay.key != relay.cert && relay.key != relay.client_ca_cert,
+                "relay.key must be separate from public certificates"
+            );
+        }
         match &self.proxy_tls {
             Some(ProxyTlsSettings::Files { cert, key }) => {
                 ensure!(
@@ -1186,6 +1215,12 @@ dir = "ca-material""#
 source = "builtin"
 dir = "ca-material"
 
+[relay]
+listen = "127.0.0.1:8443"
+cert = "relay.pem"
+key = "relay.key"
+client_ca_cert = "relay-client-ca.pem"
+
 [authorization]
 max_policy_cache_duration = 15
 
@@ -1207,6 +1242,16 @@ key = "authorization-client.key""#,
             config: Some(config_path),
         })
         .unwrap();
+        let relay = settings.relay.as_ref().unwrap();
+        assert_eq!(relay.cert, dir.path().join("relay.pem"));
+        assert_eq!(relay.key, dir.path().join("relay.key"));
+        assert_eq!(relay.client_ca_cert, dir.path().join("relay-client-ca.pem"));
+        let mut invalid = settings.clone();
+        invalid.relay.as_mut().unwrap().listen = invalid.listen;
+        assert!(invalid.validate().is_err());
+        let mut invalid = settings.clone();
+        invalid.authorization = None;
+        assert!(invalid.validate().is_err());
         let authorization = settings.authorization.expect("authorization settings");
         assert_eq!(authorization.max_policy_cache_duration, 15);
         assert_eq!(authorization.services[0].name, "central");
@@ -1735,6 +1780,7 @@ policies = "policies.toml"
         let settings = Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
             proxy_tls: None,
+            relay: None,
             authentication: Default::default(),
             proxy_protocol: ProxyProtocolMode::Off,
             proxy_protocol_allowed_cidrs: None,
@@ -1811,6 +1857,7 @@ policies = "policies.toml"
         let mut settings = Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
             proxy_tls: None,
+            relay: None,
             authentication: Default::default(),
             proxy_protocol: ProxyProtocolMode::Off,
             proxy_protocol_allowed_cidrs: None,
@@ -1876,6 +1923,7 @@ policies = "policies.toml"
         let settings = Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
             proxy_tls: None,
+            relay: None,
             authentication: Default::default(),
             proxy_protocol: ProxyProtocolMode::Off,
             proxy_protocol_allowed_cidrs: None,
@@ -1934,6 +1982,7 @@ policies = "policies.toml"
         let settings = Settings {
             listen: "127.0.0.1:0".parse().unwrap(),
             proxy_tls: None,
+            relay: None,
             authentication: Default::default(),
             proxy_protocol: ProxyProtocolMode::Required,
             proxy_protocol_allowed_cidrs: None,

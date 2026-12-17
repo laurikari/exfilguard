@@ -34,7 +34,7 @@ use super::config::{
 };
 use super::credentials::CredentialPreparerClient;
 use super::policy::{
-    CredentialAuthorization, DynamicPolicy, build_dynamic_credential, make_dynamic_rule,
+    DelegatedAuthorization, DynamicPolicy, build_dynamic_credential, make_dynamic_rule,
 };
 
 const AUTHORIZATION_SCHEME: &str = "ExfilGuard";
@@ -64,9 +64,32 @@ impl AuthorizationToken {
         let Some((scheme, token)) = value.split_once(' ') else {
             return Err(AuthorizationError::Denied);
         };
-        if !scheme.eq_ignore_ascii_case(AUTHORIZATION_SCHEME)
-            || token.is_empty()
-            || token.contains(char::is_whitespace)
+        if !scheme.eq_ignore_ascii_case(AUTHORIZATION_SCHEME) {
+            return Err(AuthorizationError::Denied);
+        }
+        Self::from_token(token)
+    }
+
+    pub(crate) async fn read_lease(
+        reader: &mut (impl tokio::io::AsyncRead + Unpin),
+        max_header_size: usize,
+    ) -> Result<Arc<Self>> {
+        use tokio::io::AsyncReadExt;
+        // The relay sends the bare token. Apply the same effective size limit
+        // as a Proxy-Authorization value, accounting for the scheme and space.
+        let len = usize::from(reader.read_u16().await?);
+        ensure!(
+            len > 0 && len + AUTHORIZATION_SCHEME.len() < max_header_size,
+            "invalid relay lease size"
+        );
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        reader.read_exact(&mut bytes).await?;
+        let token = std::str::from_utf8(&bytes).map_err(|_| AuthorizationError::Denied)?;
+        Ok(Self::from_token(token)?)
+    }
+
+    fn from_token(token: &str) -> Result<Arc<Self>, AuthorizationError> {
+        if token.is_empty()
             || !token
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
@@ -97,9 +120,10 @@ impl AuthorizationToken {
 
 pub(crate) struct ResolvedAuthorizationPolicy {
     pub(crate) dynamic: DynamicPolicy,
-    pub(crate) policy_version: Arc<str>,
+    pub(crate) policy_version_id: Arc<str>,
     /// Session grants can outlive the policy cache entry.
     pub(crate) expires_at: Instant,
+    wall_expires_at: u64,
     wall_valid_until: u64,
     valid_until: Instant,
 }
@@ -110,13 +134,23 @@ impl ResolvedAuthorizationPolicy {
             && unix_now().is_some_and(|now| now < self.wall_valid_until)
     }
 
+    pub(crate) fn check_expiry(&self) -> Result<()> {
+        ensure!(
+            Instant::now() < self.expires_at
+                && unix_now().is_some_and(|now| now < self.wall_expires_at),
+            crate::proxy::forward_error::AuthorizationExpired
+        );
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn from_test_rules(rules: Vec<crate::config::Rule>) -> Arc<Self> {
         let now = unix_now().unwrap();
         Arc::new(Self {
             dynamic: DynamicPolicy::compile_rules(rules).unwrap(),
-            policy_version: Arc::from("test-policy"),
+            policy_version_id: Arc::from("test-policy"),
             expires_at: Instant::now() + Duration::from_secs(60),
+            wall_expires_at: now + 60,
             wall_valid_until: now + 60,
             valid_until: Instant::now() + Duration::from_secs(60),
         })
@@ -201,6 +235,7 @@ struct PolicyResponse {
     rules: Vec<DynamicRuleWire>,
 }
 
+#[derive(Debug)]
 enum PolicyResponseError {
     Denied,
     Invalid,
@@ -399,14 +434,18 @@ impl AuthorizationServices {
 
     pub(crate) async fn prepare_headers(
         &self,
-        authorization: &CredentialAuthorization,
+        authorization: &DelegatedAuthorization,
         request: &mut FinalizedRequestV1,
         peer: SocketAddr,
         max_header_bytes: usize,
     ) -> Result<()> {
+        let credential = authorization
+            .credential
+            .as_deref()
+            .expect("credential decision");
         let service = self
             .services
-            .get(&authorization.authorization_service)
+            .get(&credential.authorization_service)
             .context("credential decision references an unavailable authorization service")?;
         service
             .credential_preparer
@@ -602,6 +641,15 @@ impl AuthorizationService {
             if expired {
                 cache.entries.pop(&key);
             }
+            // A lookup with no waiters is terminal. A new request must not
+            // revive work that the previous request abandoned.
+            if cache
+                .pending
+                .get(&key)
+                .is_some_and(|sender| sender.receiver_count() == 0)
+            {
+                cache.pending.remove(&key);
+            }
             if let Some(resolution) = cache.pending.get(&key) {
                 (resolution.subscribe(), None)
             } else {
@@ -622,10 +670,19 @@ impl AuthorizationService {
             tokio::spawn(async move {
                 let result = tokio::select! {
                     biased;
-                    _ = sender.closed(), if key.context.is_some() => Err(AuthorizationError::Unavailable),
+                    _ = sender.closed() => Err(AuthorizationError::Unavailable),
                     result = resolver.resolve_uncached(&token, peer, &key) => result,
                 };
                 let mut cache = cache.lock().await;
+                // A canceled worker may finish after a replacement starts.
+                // Only the active worker may publish a result for this key.
+                if !cache
+                    .pending
+                    .get(&key)
+                    .is_some_and(|current| current.same_channel(&sender))
+                {
+                    return;
+                }
                 cache.pending.remove(&key);
                 match &result {
                     Ok(policy) => {
@@ -798,6 +855,12 @@ impl PolicyResolver {
             ));
         }
         let dynamic = DynamicPolicy::compile(rules)?;
+        let version_hash = Sha256::digest(policy_version.as_bytes());
+        let policy_version_id: String = version_hash
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let wall_expires_at = expires_at;
         let wall_valid_until = expires_at.min(cache_until);
         let ttl = bounded_cache_ttl(now_system, wall_valid_until, self.max_cache_duration)?;
         let expires_at = resolved_at
@@ -809,8 +872,9 @@ impl PolicyResolver {
 
         Ok(Arc::new(ResolvedAuthorizationPolicy {
             dynamic,
-            policy_version: Arc::from(policy_version),
+            policy_version_id: Arc::from(policy_version_id),
             expires_at,
+            wall_expires_at,
             wall_valid_until,
             valid_until,
         }))
@@ -1295,8 +1359,9 @@ mod tests {
                 None,
             )])
             .unwrap(),
-            policy_version: Arc::from("expired-policy"),
+            policy_version_id: Arc::from("expired-policy"),
             expires_at: Instant::now() + Duration::from_secs(60),
+            wall_expires_at: now + 60,
             wall_valid_until: now,
             valid_until: Instant::now(),
         });
@@ -1379,6 +1444,53 @@ mod tests {
                 "accepted invalid policy_version"
             );
         }
+    }
+
+    #[test]
+    fn policy_version_is_replaced_by_a_stable_digest() {
+        let service = test_service(MockPolicyClient::new(vec![]), Duration::from_secs(30));
+        let raw = "secret-reflected-in-version";
+        let response = active_response(30, serde_json::json!({"policy_version": raw}));
+        let policy = service
+            .resolver
+            .parse_response(&response, "192.0.2.10".parse().unwrap())
+            .unwrap();
+        assert_eq!(policy.policy_version_id.len(), 64);
+        assert!(!policy.policy_version_id.contains(raw));
+        let again = service
+            .resolver
+            .parse_response(&response, "192.0.2.10".parse().unwrap())
+            .unwrap();
+        assert_eq!(policy.policy_version_id, again.policy_version_id);
+    }
+
+    #[test]
+    fn grant_expiry_is_checked_independently_of_cache_expiry() {
+        let now = unix_now().unwrap();
+        let mut policy = ResolvedAuthorizationPolicy {
+            dynamic: DynamicPolicy::compile_rules(vec![make_dynamic_rule(
+                0,
+                RuleAction::Allow,
+                MethodMatch::Any,
+                None,
+                None,
+            )])
+            .unwrap(),
+            policy_version_id: Arc::from("test"),
+            expires_at: Instant::now() + Duration::from_secs(60),
+            wall_expires_at: now + 60,
+            wall_valid_until: now + 60,
+            valid_until: Instant::now() + Duration::from_secs(60),
+        };
+        assert!(policy.check_expiry().is_ok());
+        policy.valid_until = Instant::now() - Duration::from_secs(1);
+        policy.wall_valid_until = now - 1;
+        assert!(policy.check_expiry().is_ok());
+        policy.expires_at = Instant::now() - Duration::from_secs(1);
+        assert!(policy.check_expiry().is_err());
+        policy.expires_at = Instant::now() + Duration::from_secs(60);
+        policy.wall_expires_at = now - 1;
+        assert!(policy.check_expiry().is_err());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1568,9 +1680,16 @@ mod tests {
         second.abort();
         let _ = first.await;
         let _ = second.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !service.cache.lock().await.pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
 
         let mut pending = Vec::new();
-        for index in 0..15 {
+        for index in 0..16 {
             let token = AuthorizationToken::parse(
                 format!("ExfilGuard cancelled-token-{index}").as_bytes(),
                 128,
@@ -1592,14 +1711,20 @@ mod tests {
             service.resolve_context(&saturated, peer, None, None).await,
             Err(AuthorizationError::Unavailable)
         ));
-        assert_eq!(policy_client.calls.load(Ordering::SeqCst), 16);
+        assert_eq!(policy_client.calls.load(Ordering::SeqCst), 17);
 
+        let coalesced_token =
+            AuthorizationToken::parse(b"ExfilGuard cancelled-token-0", 128).unwrap();
         let coalesced = tokio::spawn({
             let service = service.clone();
-            async move { service.resolve_context(&token, peer, None, None).await }
+            async move {
+                service
+                    .resolve_context(&coalesced_token, peer, None, None)
+                    .await
+            }
         });
         tokio::task::yield_now().await;
-        assert_eq!(policy_client.calls.load(Ordering::SeqCst), 16);
+        assert_eq!(policy_client.calls.load(Ordering::SeqCst), 17);
         coalesced.abort();
         let _ = coalesced.await;
 
@@ -1607,8 +1732,14 @@ mod tests {
             task.abort();
             let _ = task.await;
         }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !service.cache.lock().await.pending.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         let cache = service.cache.lock().await;
-        assert_eq!(cache.pending.len(), 16);
         assert!(cache.entries.is_empty());
     }
 

@@ -1,14 +1,14 @@
 use std::net::SocketAddr;
 
 use anyhow::{Result, bail};
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::proxy::AppContext;
 use crate::proxy::connect::{self, InspectedConnection};
+use crate::proxy::downstream::Downstream;
 
 use super::dispatch::{self, HttpConnection, LoopOutcome};
 
-pub(crate) async fn handle_http<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub(crate) async fn handle_http<S: Downstream>(
     stream: S,
     peer: SocketAddr,
     app: AppContext,
@@ -27,7 +27,7 @@ pub(crate) async fn handle_decrypted_https<S>(
     inspected: InspectedConnection,
 ) -> Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: Downstream,
 {
     match dispatch::serve_http_loop(stream, peer, &app, HttpConnection::Inspected(inspected))
         .await?

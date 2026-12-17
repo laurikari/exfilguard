@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{Level, warn};
 use uuid::Uuid;
 
+use crate::proxy::downstream::Downstream;
 use crate::{
     logging::AccessLogBuilder,
     proxy::{
@@ -136,7 +137,7 @@ impl ConnectSession {
             .await
     }
 
-    pub async fn process_tls_bump_preflight<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    pub async fn process_tls_bump_preflight<S: Downstream>(
         &mut self,
         stream: S,
         client: Arc<str>,
@@ -252,7 +253,7 @@ impl ConnectSession {
         Ok(())
     }
 
-    async fn run_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    async fn run_bump<S: Downstream>(
         &mut self,
         stream: S,
         resolved: ResolvedTarget,
@@ -339,7 +340,7 @@ impl ConnectSession {
         .await
     }
 
-    async fn handle_bump_preflight_path<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    async fn handle_bump_preflight_path<S: Downstream>(
         &mut self,
         stream: S,
         client: Arc<str>,

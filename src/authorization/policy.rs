@@ -82,7 +82,6 @@ pub(crate) struct DynamicCredential {
 
 #[derive(Clone)]
 pub(crate) struct CredentialAuthorization {
-    pub(crate) token: Arc<AuthorizationToken>,
     pub(crate) authorization_service: Arc<str>,
     pub(crate) credential_reference: Arc<str>,
     pub(crate) protected_headers: Arc<[HeaderName]>,
@@ -102,7 +101,7 @@ impl std::fmt::Debug for DelegatedAuthorization {
         formatter
             .debug_struct("DelegatedAuthorization")
             .field("authorization_token_id", &self.token.correlation())
-            .field("policy_version", &self.policy.policy_version)
+            .field("policy_version_id", &self.policy.policy_version_id)
             .field("rule", &self.rule)
             .field("has_credential", &self.credential.is_some())
             .finish()
@@ -128,7 +127,6 @@ pub(crate) fn build_dynamic_credential(
 }
 
 pub(crate) fn authorize_credential(
-    token: Arc<AuthorizationToken>,
     authorization_service: Arc<str>,
     dynamic: Option<&DynamicCredential>,
     request: &Request<'_>,
@@ -156,7 +154,6 @@ pub(crate) fn authorize_credential(
     let protected_headers = dynamic.protected_headers.clone();
     let body_access = dynamic.body_access;
     Ok(Some(Arc::new(CredentialAuthorization {
-        token,
         authorization_service,
         credential_reference,
         protected_headers,

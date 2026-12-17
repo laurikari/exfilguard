@@ -3,20 +3,10 @@ use std::net::SocketAddr;
 use anyhow::Result;
 use async_trait::async_trait;
 
-use crate::authorization::{AuthorizationServices, AuthorizationToken};
+use crate::authentication::ConnectionSession;
 use crate::policy::matcher::PolicySnapshot;
 use crate::proxy::policy_eval::{self, PolicyLogConfig, PolicyOutcome};
 use crate::proxy::request::{ParsedRequest, TargetLog};
-
-/// Observe EOF without consuming a request body or pipelined bytes.
-pub(crate) async fn wait_for_http1_disconnect(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) {
-    use tokio::io::AsyncBufReadExt;
-    if let Ok(bytes) = reader.fill_buf().await
-        && !bytes.is_empty()
-    {
-        std::future::pending::<()>().await;
-    }
-}
 
 /// The core abstraction for request processing.
 ///
@@ -77,52 +67,30 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
     peer: SocketAddr,
     parsed: &'req ParsedRequest,
     snapshot: &PolicySnapshot,
-    authorization: Option<(
-        &AuthorizationServices,
-        Option<&std::sync::Arc<AuthorizationToken>>,
-    )>,
+    session: &ConnectionSession,
     request_deadline: Option<std::time::Instant>,
     target_log: TargetLog,
     log_config: PolicyLogConfig,
     handler: &mut H,
 ) -> Result<H::Output> {
-    let authorization_service = snapshot
-        .request_client(peer.ip(), parsed.client_name.as_deref())
-        .and_then(|client| client.authorization_service.as_ref());
-    let policy_outcome = if let Some(service_name) = authorization_service {
-        let Some((authorization, authorization_token)) = authorization else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
-            tracing::error!(
-                peer = %peer,
-                request_id = log.request_id(),
-                authorization_service = %service_name,
-                "client references an unavailable authorization service"
-            );
-            return handler.on_auth_deny(log).await;
-        };
-        let Some(token) = authorization_token else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
-            tracing::warn!(
-                peer = %peer,
-                request_id = log.request_id(),
-                "delegated request has no authorization token"
-            );
-            return handler.on_auth_deny(log).await;
-        };
-        let Some(service) = authorization.service(service_name) else {
-            let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
-            tracing::error!(
-                peer = %peer,
-                request_id = log.request_id(),
-                authorization_service = %service_name,
-                "client references an unavailable authorization service"
-            );
-            return handler.on_auth_deny(log).await;
-        };
+    let client = snapshot.request_client(peer.ip(), parsed.client_name.as_deref());
+    let authorization_service = client.and_then(|client| client.authorization_service.as_ref());
+    let lease = session.lease();
+    if authorization_service != lease.map(|lease| lease.service.name()) {
+        tracing::error!(peer = %peer, "policy client and connection authorization disagree");
+        return handler
+            .on_auth_deny(policy_eval::RequestLogContext::new(
+                peer, parsed, target_log,
+            ))
+            .await;
+    }
+    let policy_outcome = if let Some(lease) = lease {
+        let service = &lease.service;
+        let token = &lease.token;
         let lookup = service.resolve(token, peer, parsed, request_deadline);
         let result = tokio::select! {
             biased;
-            _ = handler.wait_for_disconnect(), if service.contextual() => {
+            _ = handler.wait_for_disconnect() => {
                 anyhow::bail!("downstream disconnected during authorization");
             }
             result = lookup => result,
@@ -147,6 +115,11 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
                     authorization_token_id = token.correlation(),
                     "proxy authorization denied"
                 );
+                if lease.is_relay() {
+                    return handler
+                        .on_default_deny(policy_eval::DefaultDenyOutcome { log })
+                        .await;
+                }
                 return handler.on_auth_deny(log).await;
             }
             Err(crate::authorization::AuthorizationError::Unavailable) => {
@@ -172,11 +145,9 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
     } else {
         policy_eval::evaluate_request(peer, parsed, snapshot, target_log, log_config)
     };
-    let anonymous = snapshot
-        .request_client(peer.ip(), parsed.client_name.as_deref())
-        .is_some_and(|client| {
-            client.password_hash.is_none() && client.authorization_service.is_none()
-        });
+    let anonymous = client.is_some_and(|client| {
+        client.password_hash.is_none() && client.authorization_service.is_none()
+    });
     if anonymous && snapshot.authentication_available(peer.ip()) {
         match policy_outcome {
             PolicyOutcome::Deny(outcome) => return handler.on_auth_deny(outcome.log).await,

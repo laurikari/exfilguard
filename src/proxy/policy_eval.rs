@@ -281,7 +281,7 @@ pub(crate) fn evaluate_delegated_request<'a>(
             &log_ctx,
             static_client.as_ref(),
             token.correlation(),
-            authorization_policy.policy_version.as_ref(),
+            authorization_policy.policy_version_id.as_ref(),
             None,
         );
         return PolicyOutcome::DefaultDeny(DefaultDenyOutcome { log: log_ctx });
@@ -295,14 +295,13 @@ pub(crate) fn evaluate_delegated_request<'a>(
                 &log_ctx,
                 static_client.as_ref(),
                 token.correlation(),
-                authorization_policy.policy_version.as_ref(),
+                authorization_policy.policy_version_id.as_ref(),
                 Some(rule.as_ref()),
             );
             return PolicyOutcome::DefaultDeny(DefaultDenyOutcome { log: log_ctx });
         }
     };
     let credential = match authorize_credential(
-        token.clone(),
         authorization_service,
         dynamic_evaluation.credential.as_ref(),
         &policy_request,
@@ -313,7 +312,7 @@ pub(crate) fn evaluate_delegated_request<'a>(
             tracing::warn!(
                 peer = %peer,
                 authorization_token_id = token.correlation(),
-                policy_version = %authorization_policy.policy_version,
+                policy_version_id = %authorization_policy.policy_version_id,
                 error = %error,
                 "credential request denied"
             );
@@ -393,7 +392,7 @@ fn evaluate_delegated_connect<'a>(
     tracing::debug!(
         peer = %peer,
         authorization_token_id = token.correlation(),
-        policy_version = %authorization_policy.policy_version,
+        policy_version_id = %authorization_policy.policy_version_id,
         "raw CONNECT tunnel disabled for delegated authorization; evaluating TLS inspection preflight"
     );
     if let Some(preflight) =
@@ -483,10 +482,10 @@ fn log_policy_allow(
         .authorization
         .as_ref()
         .map(|authorization| authorization.token.correlation());
-    let authorization_policy_version = decision
+    let authorization_policy_version_id = decision
         .authorization
         .as_ref()
-        .map(|authorization| authorization.policy.policy_version.as_ref());
+        .map(|authorization| authorization.policy.policy_version_id.as_ref());
     let authorization_rule = decision
         .authorization
         .as_ref()
@@ -509,7 +508,7 @@ fn log_policy_allow(
         inner_method = inner_method,
         effective_mode = effective_mode,
         authorization_token_id = authorization_token_id,
-        authorization_policy_version = authorization_policy_version,
+        authorization_policy_version_id = authorization_policy_version_id,
         authorization_rule = authorization_rule,
         "{message}"
     );
@@ -521,14 +520,14 @@ fn log_authorization_deny(
     log: &RequestLogContext<'_>,
     client: &str,
     authorization_token_id: &str,
-    policy_version: &str,
+    policy_version_id: &str,
     authorization_rule: Option<&str>,
 ) {
     tracing::info!(
         peer = %peer,
         client,
         authorization_token_id,
-        authorization_policy_version = policy_version,
+        authorization_policy_version_id = policy_version_id,
         authorization_rule,
         method = %parsed.method,
         scheme = scheme_name(parsed.scheme),

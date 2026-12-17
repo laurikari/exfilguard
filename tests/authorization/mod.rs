@@ -31,6 +31,8 @@ use tokio_rustls::TlsAcceptor;
 
 pub const AUTHORIZATION_TOKEN: &str = "integration-token";
 pub const REFLECTED_TOKEN: &str = "reflected-integration-token";
+pub const DELAYED_TOKEN: &str = "delayed-lease";
+pub const EXPIRING_TOKEN: &str = "expiring-lease";
 const AUDIENCE: &str = "integration-audience";
 pub const CREDENTIAL_REFERENCE: &str = "integration-credential";
 pub const AUTHORIZATION_SERVICE: &str = "integration-authorization";
@@ -319,7 +321,13 @@ async fn serve_authorization_request(
         "/policy" => {
             policy_requests.lock().unwrap().push(request.clone());
             policy_calls.fetch_add(1, Ordering::SeqCst);
+            if request["authorization_token"] == DELAYED_TOKEN {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
             let context = &request["context"];
+            if context["path"] == "/delayed" {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
             if context["path"] == "/pending" {
                 // Hold the policy request until the proxy cancels it.
                 let _ = tls.read_u8().await;
@@ -341,7 +349,7 @@ async fn serve_authorization_request(
                 || context["path"] == "/deny-inner"
                 || !matches!(
                     request["authorization_token"].as_str(),
-                    Some(AUTHORIZATION_TOKEN | "second-lease")
+                    Some(AUTHORIZATION_TOKEN | "second-lease" | DELAYED_TOKEN | EXPIRING_TOKEN)
                 )
                 || request.get("audience").and_then(Value::as_str) != Some(AUDIENCE)
             {
@@ -353,8 +361,8 @@ async fn serve_authorization_request(
                         "active": true,
                         "audience": AUDIENCE,
                         "client_constraints": {"source_ip": request["source_ip"].clone()},
-                        "expires_at": now + 120,
-                        "cache_until": now + 30,
+                        "expires_at": now + if request["authorization_token"] == EXPIRING_TOKEN { 2 } else { 120 },
+                        "cache_until": now + if request["authorization_token"] == EXPIRING_TOKEN { 2 } else { 30 },
                         "policy_version": "integration-v1",
                         "rules": rules
                     }),
@@ -541,8 +549,8 @@ fn encode_cbor_major(output: &mut Vec<u8>, major: u8, value: u64) {
 pub struct ServiceTls {
     server_config: Arc<ServerConfig>,
     pub ca_path: std::path::PathBuf,
-    client_cert_path: std::path::PathBuf,
-    client_key_path: std::path::PathBuf,
+    pub client_cert_path: std::path::PathBuf,
+    pub client_key_path: std::path::PathBuf,
     signing_issuer: Issuer<'static, KeyPair>,
 }
 

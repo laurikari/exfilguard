@@ -99,6 +99,9 @@ where
         Some(finalized) => finalized.encode_http1_head(),
         None => build_upstream_request(request, headers, &body_plan, offer),
     });
+    if let Some(authorization) = &decision.authorization {
+        authorization.policy.check_expiry()?;
+    }
     let upstream_request_instant = Instant::now();
     write_all_with_timeout(
         &mut connection.stream,

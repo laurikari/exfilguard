@@ -33,6 +33,9 @@ struct CredentialPreparationFailed {
 }
 
 pub(crate) fn credential_preparation_failed(source: Error) -> Error {
+    if source.is::<AuthorizationExpired>() {
+        return source;
+    }
     CredentialPreparationFailed { source }.into()
 }
 
@@ -140,7 +143,7 @@ impl MisdirectedRequest {
 }
 
 #[derive(Debug, Error)]
-#[error("delegated authorization expired before the protocol switch")]
+#[error("delegated authorization expired before forwarding")]
 pub(crate) struct AuthorizationExpired;
 
 /// Normalized classification of forwarding failures so HTTP/1.1 and HTTP/2 can react consistently.

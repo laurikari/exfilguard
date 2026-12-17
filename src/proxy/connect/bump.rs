@@ -5,12 +5,13 @@ use anyhow::{Context, Result, anyhow};
 use rustls::{
     crypto::aws_lc_rs, pki_types::ServerName, server::ServerConfig, sign::SingleCertAndKey,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::warn;
 
+use crate::proxy::downstream::Downstream;
 use crate::proxy::{
     AppContext,
     http::handle_decrypted_https,
@@ -27,7 +28,7 @@ pub struct BumpStats {
     pub handshake_bytes: u64,
 }
 
-pub async fn handle_bump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+pub async fn handle_bump<S: Downstream>(
     mut stream: S,
     target: &ConnectTarget,
     inspected: InspectedConnection,

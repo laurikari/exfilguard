@@ -353,6 +353,7 @@ mod tests {
         assert!(!super::super::should_retry_reused_connection(
             true,
             &Method::GET,
+            false,
             BodyPlan::Empty,
             &crate::proxy::forward_limits::ResponseProgress::default(),
             &err,
@@ -481,6 +482,7 @@ mod tests {
         assert!(!super::super::should_retry_reused_connection(
             true,
             &Method::GET,
+            false,
             BodyPlan::Empty,
             &crate::proxy::forward_limits::ResponseProgress::default(),
             &error,

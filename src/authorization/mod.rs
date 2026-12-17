@@ -11,5 +11,6 @@ pub(crate) use finalized::{
 };
 pub(crate) use policy::DelegatedAuthorization;
 pub(crate) use service::{
-    AuthorizationError, AuthorizationServices, AuthorizationToken, ResolvedAuthorizationPolicy,
+    AuthorizationError, AuthorizationService, AuthorizationServices, AuthorizationToken,
+    ResolvedAuthorizationPolicy,
 };
