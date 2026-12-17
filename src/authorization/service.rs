@@ -208,6 +208,21 @@ struct CacheState {
     pending_capacity: usize,
 }
 
+impl CacheState {
+    fn join_pending(&mut self, key: &CacheKey) -> Option<SharedResolution> {
+        let sender = self.pending.get(key)?;
+        // Waiters can disconnect without the cache lock. Subscribe first so
+        // the worker cannot observe zero waiters after we decide to join.
+        let receiver = sender.subscribe();
+        if sender.receiver_count() > 1 {
+            return Some(receiver);
+        }
+        // Our subscription may have reopened a channel already cancelled.
+        self.pending.remove(key);
+        None
+    }
+}
+
 #[derive(Clone, Serialize)]
 struct PolicyRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -641,17 +656,8 @@ impl AuthorizationService {
             if expired {
                 cache.entries.pop(&key);
             }
-            // A lookup with no waiters is terminal. A new request must not
-            // revive work that the previous request abandoned.
-            if cache
-                .pending
-                .get(&key)
-                .is_some_and(|sender| sender.receiver_count() == 0)
-            {
-                cache.pending.remove(&key);
-            }
-            if let Some(resolution) = cache.pending.get(&key) {
-                (resolution.subscribe(), None)
+            if let Some(receiver) = cache.join_pending(&key) {
+                (receiver, None)
             } else {
                 if cache.pending.len() >= cache.pending_capacity {
                     return Err(AuthorizationError::Unavailable);
@@ -1616,6 +1622,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(policy_client.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn new_waiter_replaces_cancelled_lookup_before_worker_cleanup() {
+        let backend = MockPolicyClient::new(vec![Ok(active_response(30, serde_json::json!({})))]);
+        let service = test_service(backend.clone(), Duration::from_secs(30));
+        let peer = "192.0.2.1:1234".parse().unwrap();
+        let token = AuthorizationToken::parse(b"ExfilGuard token", 128).unwrap();
+        let mut first = Box::pin(service.resolve_context(&token, peer, None, None));
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let abandoned = {
+            let mut cache = service.cache.lock().await;
+            cache.pending_capacity = 1;
+            cache.pending.values().next().unwrap().clone()
+        };
+        drop(first);
+        abandoned.closed().await;
+
+        // Join before the old worker can remove its entry. Its cancellation
+        // must never reach the replacement, even at the pending limit.
+        let mut next = Box::pin(service.resolve_context(&token, peer, None, None));
+        assert!(futures::poll!(next.as_mut()).is_pending());
+        assert!(
+            abandoned
+                .send(Some(Err(AuthorizationError::Unavailable)))
+                .is_err()
+        );
+        next.await.unwrap();
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
