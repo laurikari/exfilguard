@@ -14,7 +14,10 @@ pub(crate) trait Downstream: AsyncRead + AsyncWrite + Unpin + Send + 'static {
 
 impl Downstream for TcpStream {
     fn read_closed(&self) -> bool {
-        match self.ready(Interest::READABLE).now_or_never() {
+        match self
+            .ready(Interest::READABLE | Interest::ERROR)
+            .now_or_never()
+        {
             Some(Ok(ready)) => ready.is_read_closed() || ready.is_error(),
             Some(Err(_)) => true,
             None => false,

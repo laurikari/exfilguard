@@ -11,7 +11,6 @@ use zeroize::Zeroizing;
 
 use crate::authorization::FinalizedRequestV1;
 use crate::io_util::write_all_with_timeout;
-use crate::proxy::forward_error::AuthorizationExpired;
 use crate::util::timeout_with_context;
 
 use super::cache::{CacheResponse, prepare_cache_write};
@@ -219,12 +218,8 @@ where
 
     let override_connection = match disposition {
         Disposition::Upgrade(_) => {
-            if decision
-                .authorization
-                .as_ref()
-                .is_some_and(|auth| tokio::time::Instant::now() >= auth.policy.expires_at)
-            {
-                return Err(AuthorizationExpired.into());
+            if let Some(authorization) = &decision.authorization {
+                authorization.policy.check_expiry()?;
             }
             Some(ConnectionOverride::WebSocket)
         }
