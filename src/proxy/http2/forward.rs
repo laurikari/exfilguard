@@ -20,6 +20,7 @@ use crate::{
     proxy::headers::{
         response_header_should_skip, sanitize_request_trailer_map, sanitize_response_trailer_map,
     },
+    proxy::http::InvalidRequestBody,
     util::timeout_with_context,
 };
 
@@ -157,7 +158,7 @@ async fn upload_request_body(
     {
         Some(trailers) => {
             let sanitized = sanitize_request_trailer_map(&trailers, max_request_header_bytes)
-                .context("invalid HTTP/2 request trailers from client")?;
+                .map_err(|err| InvalidRequestBody::new(body_tracker.total(), err.to_string()))?;
             if sanitized.is_empty() {
                 send_stream
                     .send_data(Bytes::new(), true)
@@ -207,7 +208,7 @@ pub(super) async fn buffer_request_body(
     })
     .await?;
     if trailers.is_some() {
-        return Err(crate::proxy::http::InvalidRequestBody::new(
+        return Err(InvalidRequestBody::new(
             tracker.total(),
             "credential-bearing requests must not contain trailers",
         )

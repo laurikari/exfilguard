@@ -15,7 +15,7 @@ use crate::{
         http::respond_with_access_log,
         policy_eval::{self, PolicyLogConfig},
         request::{EffectiveMode, ParsedRequest},
-        request_pipeline::{self, RequestHandler},
+        request_pipeline::{self, AuthDenial, RequestHandler},
     },
 };
 use async_trait::async_trait;
@@ -193,7 +193,9 @@ impl<'req, S: Downstream> RequestHandler<'req> for ConnectRequestHandler<'_, S> 
                     client.password_hash.is_none() && client.authorization_service.is_none()
                 })
         {
-            return self.respond_auth_deny(outcome.log).await;
+            return self
+                .on_auth_deny(outcome.log, AuthDenial::challenge(self.snapshot, self.peer))
+                .await;
         }
         self.respond_preflight_denial(outcome.log).await
     }
@@ -208,8 +210,23 @@ impl<'req, S: Downstream> RequestHandler<'req> for ConnectRequestHandler<'_, S> 
     async fn on_auth_deny(
         &mut self,
         log: policy_eval::RequestLogContext<'req>,
+        denial: AuthDenial,
     ) -> Result<Self::Output> {
-        self.respond_auth_deny(log).await
+        respond_with_access_log(
+            self.stream,
+            denial.status,
+            None,
+            denial.body_http1,
+            denial.challenges.as_deref(),
+            self.app.settings.response_body_idle_timeout(),
+            self.session.request_bytes(),
+            self.session.elapsed(),
+            log.access_log_builder()
+                .decision("DENY")
+                .error_reason("proxy_authentication"),
+        )
+        .await?;
+        Ok(ConnectAction::Responded)
     }
 
     async fn on_authorization_service_error(
@@ -252,29 +269,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> ConnectRequestHandler<'
                 .respond_default_denial(self.stream, &log)
                 .await?;
         }
-        Ok(ConnectAction::Responded)
-    }
-
-    async fn respond_auth_deny<'req>(
-        &mut self,
-        log: policy_eval::RequestLogContext<'req>,
-    ) -> Result<ConnectAction<'req>> {
-        let challenges = crate::authentication::challenges(self.snapshot, self.peer.ip());
-        respond_with_access_log(
-            self.stream,
-            StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-            None,
-            b"proxy authentication required\r\n",
-            Some(challenges.as_slice()),
-            self.app.settings.response_body_idle_timeout(),
-            self.session.request_bytes(),
-            self.session.elapsed(),
-            log.access_log_builder()
-                .status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-                .decision("DENY")
-                .error_reason("proxy_authentication"),
-        )
-        .await?;
         Ok(ConnectAction::Responded)
     }
 }

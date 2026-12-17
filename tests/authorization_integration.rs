@@ -1111,7 +1111,50 @@ async fn expired_h2_upload_is_denied_without_interrupting_an_active_stream() -> 
             .await?
             .contains("path=/stream")
     );
-    assert_eq!(origin.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(origin.accepts.load(Ordering::SeqCst), 2);
+    task.abort();
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2_proxy_credentials_in_trailers_fail_only_the_upload() -> Result<()> {
+    let (harness, origin, _services) = h2_credential_fixture().await?;
+    let port = origin.addr.port();
+    let tls = harness
+        .connect_bumped_tls(
+            harness.connect().await?,
+            "localhost",
+            port,
+            ClientProtocols::Http2Only,
+            &proxy_authorization(),
+        )
+        .await?;
+    let (mut sender, connection) = h2::client::handshake(tls).await?;
+    let task = tokio::spawn(connection);
+
+    let control = http::Request::post(format!("https://localhost:{port}/stream")).body(())?;
+    let (response, mut control_body) = sender.send_request(control, false)?;
+    let response = response.await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let request = http::Request::post(format!("https://localhost:{port}/upload")).body(())?;
+    let (rejected, mut upload) = sender.send_request(request, false)?;
+    upload.send_data(Bytes::from_static(b"body"), false)?;
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        http::header::PROXY_AUTHORIZATION,
+        http::HeaderValue::from_static("Basic abc"),
+    );
+    upload.send_trailers(trailers)?;
+    assert_eq!(rejected.await?.status(), StatusCode::BAD_REQUEST);
+
+    control_body.send_data(Bytes::new(), true)?;
+    assert!(
+        read_h2_body(response.into_body())
+            .await?
+            .contains("path=/stream")
+    );
     task.abort();
     harness.shutdown().await;
     Ok(())
@@ -1174,6 +1217,11 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
             .contains(PROTECTED_VALUE)
     );
     assert_eq!(services.credential_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        origin.accepts.load(Ordering::SeqCst),
+        1,
+        "only CONNECT preflight should have contacted the origin"
+    );
 
     let credential_request = http::Request::builder()
         .method(Method::GET)
@@ -1181,6 +1229,11 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
         .body(())?;
     let (credential_response, _) = sender.send_request(credential_request, true)?;
     let credential_body = read_h2_body(credential_response.await?.into_body()).await?;
+    assert_eq!(
+        origin.accepts.load(Ordering::SeqCst),
+        2,
+        "the first approved request should open a fresh connection"
+    );
     let authority = format!("localhost:{}", origin.addr.port());
     assert_eq!(
         credential_body,
@@ -1315,8 +1368,8 @@ async fn inspected_h2_applies_credentials_on_shared_token_connection() -> Result
     }
     assert_eq!(
         origin.accepts.load(Ordering::SeqCst),
-        1,
-        "one token-bound H2 session should share one origin connection"
+        2,
+        "approved streams should share one fresh connection after the CONNECT preflight"
     );
 
     connection_task.abort();
@@ -1355,6 +1408,12 @@ async fn serve_h2_origin_request(
         "path={path}\nauthorization={authorization}\nauthority={authority}\nhost-present={host_present}"
     );
     let response = http::Response::builder().status(StatusCode::OK).body(())?;
+    // Wait for the upload to finish so an early response cannot race trailer validation.
+    if path == "/upload" {
+        read_h2_body(request.into_body()).await?;
+        respond.send_response(response, true)?;
+        return Ok(());
+    }
     let mut send = respond.send_response(response, false)?;
     if path == "/stream" {
         read_h2_body(request.into_body()).await?;
@@ -1526,6 +1585,11 @@ async fn h2_rejects_changed_malformed_and_duplicate_proxy_tokens() -> Result<()>
         );
     }
     assert_eq!(services.credential_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        origin.accepts.load(Ordering::SeqCst),
+        1,
+        "token mode should still reuse the preflight connection"
+    );
     connection_task.abort();
     let _ = connection_task.await;
     harness.shutdown().await;

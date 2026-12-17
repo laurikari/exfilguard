@@ -404,6 +404,52 @@ async fn assert_closed(tls: &mut TlsStream<TcpStream>) -> Result<()> {
 }
 
 #[tokio::test]
+async fn inactive_relay_lease_takes_precedence_over_connect_policy_denial() -> Result<()> {
+    let services = AuthorizationFixture::spawn_with_rules(json!([{"action":"ALLOW"}])).await?;
+    let authorization = services.settings();
+    let relay = Relay::new()?;
+    let settings = relay.settings.clone();
+    let (clients, policies) = TestConfigBuilder::new()
+        .default_client(&["local"])
+        .policy(
+            PolicySpec::new("local").rule(
+                RuleSpec::deny(&["ANY"], "https://blocked.test/**")
+                    .status(470)
+                    .body("local denial"),
+            ),
+        )
+        .render();
+    let clients = format!("{clients}\nauthorization_service = \"{AUTHORIZATION_SERVICE}\"\n");
+    let harness = ProxyHarnessBuilder::new(&clients, &policies)?
+        .with_settings(move |config| {
+            config.authorization = Some(authorization);
+            config.relay = Some(settings);
+        })
+        .spawn()
+        .await?;
+
+    for (token, status) in [("inactive-lease", 403), (AUTHORIZATION_TOKEN, 470)] {
+        let mut client = relay.bind(token).await?;
+        client
+            .write_all(b"CONNECT blocked.test:443 HTTP/1.1\r\nHost: blocked.test:443\r\n\r\n")
+            .await?;
+        let response = read_http_response_with_length(&mut client).await?;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{response}"
+        );
+        assert_eq!(response.contains("local denial"), status == 470);
+        assert!(
+            !response
+                .to_ascii_lowercase()
+                .contains("proxy-authenticate:")
+        );
+    }
+    harness.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn relay_connect_uses_one_destination_lookup_and_rejects_inner_credentials() -> Result<()> {
     let dirs = TestDirs::new()?;
     let ca = CertificateAuthority::load_builtin(&dirs.ca_dir)?;

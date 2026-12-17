@@ -32,7 +32,7 @@ use crate::{
         },
         policy_eval::{self, AllowDecision, PolicyLogConfig, RequestLogContext},
         policy_response::{self, ForwardErrorSpec},
-        request_pipeline::{self, RequestHandler},
+        request_pipeline::{self, AuthDenial, RequestHandler},
     },
 };
 use async_trait::async_trait;
@@ -382,9 +382,9 @@ async fn process_downstream_request(
             return Ok(());
         }
     };
-    let ctx = DownstreamRequestCtx::new(meta, body, respond, peer, snapshot, start, &app);
+    let ctx = DownstreamRequestCtx::new(meta, body, respond, peer, start, &app);
     let target_log = session.target_log(&app);
-    ctx.handle(upstream, inspected, target_log).await
+    ctx.handle(upstream, inspected, &snapshot, target_log).await
 }
 
 struct DownstreamRequestCtx {
@@ -392,7 +392,6 @@ struct DownstreamRequestCtx {
     meta: SanitizedRequest,
     body: Body,
     respond: SendResponse<Bytes>,
-    snapshot: PolicySnapshot,
     request_body_timeout: Duration,
     response_header_timeout: Duration,
     response_body_timeout: Duration,
@@ -412,7 +411,6 @@ impl DownstreamRequestCtx {
         body: Body,
         respond: SendResponse<Bytes>,
         peer: SocketAddr,
-        snapshot: PolicySnapshot,
         start: Instant,
         app: &AppContext,
     ) -> Self {
@@ -422,7 +420,6 @@ impl DownstreamRequestCtx {
             meta,
             body,
             respond,
-            snapshot,
             request_body_timeout: app.settings.request_body_idle_timeout(),
             response_header_timeout: app.settings.response_header_timeout(),
             response_body_timeout: app.settings.response_body_idle_timeout(),
@@ -441,6 +438,7 @@ impl DownstreamRequestCtx {
         mut self,
         upstream: Arc<Mutex<Http2Upstream>>,
         inspected: InspectedConnection,
+        snapshot: &PolicySnapshot,
         target_log: crate::proxy::request::TargetLog,
     ) -> Result<()> {
         self.meta.parsed.flow = Some(inspected.flow);
@@ -462,7 +460,6 @@ impl DownstreamRequestCtx {
             return Ok(());
         }
         let peer = self.peer;
-        let snapshot = self.snapshot.clone();
         let parsed_for_policy = self.meta.parsed.clone();
         let mut handler = Http2RequestHandler {
             ctx: self,
@@ -471,7 +468,7 @@ impl DownstreamRequestCtx {
         request_pipeline::process_request(
             peer,
             &parsed_for_policy,
-            &snapshot,
+            snapshot,
             &inspected.client_session,
             handler.ctx.request_deadline.instant(),
             target_log,
@@ -847,22 +844,25 @@ impl<'req> RequestHandler<'req> for Http2RequestHandler {
         self.ctx.handle_default_deny(outcome).await
     }
 
-    async fn on_auth_deny(&mut self, log: RequestLogContext<'req>) -> Result<Self::Output> {
-        let challenges = crate::authentication::challenges(&self.ctx.snapshot, self.ctx.peer.ip());
+    async fn on_auth_deny(
+        &mut self,
+        log: RequestLogContext<'req>,
+        denial: AuthDenial,
+    ) -> Result<Self::Output> {
         send_error_response(
             &mut self.ctx.respond,
-            http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-            "proxy authentication required",
-            Some(challenges.as_slice()),
+            denial.status,
+            denial.body_http2,
+            denial.challenges.as_deref(),
         )
         .await?;
         log.access_log_builder()
-            .status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+            .status(denial.status)
             .decision("DENY")
             .error_reason("proxy_authentication")
             .bytes(
                 self.ctx.log_tracker.base_bytes(),
-                "proxy authentication required".len() as u64,
+                denial.body_http2.len() as u64,
             )
             .elapsed(self.ctx.log_tracker.elapsed())
             .log();

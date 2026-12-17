@@ -585,6 +585,10 @@ impl AuthorizationService {
         self.mode != PolicyMode::Token
     }
 
+    pub(crate) fn requires_request_approval(&self) -> bool {
+        self.mode == PolicyMode::Request
+    }
+
     fn context(&self, parsed: &ParsedRequest) -> Option<PolicyContext> {
         if !self.contextual() {
             return None;
@@ -593,7 +597,7 @@ impl AuthorizationService {
         // destination's rules. Request mode always asks for the inner request.
         let connect = parsed.method == Method::CONNECT
             || (self.mode == PolicyMode::Destination && parsed.flow.is_some());
-        let request = (self.mode == PolicyMode::Request && !connect).then(|| {
+        let request = (self.requires_request_approval() && !connect).then(|| {
             let (path, query) = match parsed.path.split_once('?') {
                 Some((path, query)) => (path, self.include_query.then(|| query.to_owned())),
                 None => (parsed.path.as_str(), None),
@@ -966,6 +970,7 @@ pub(super) fn parse_methods(methods: Option<Vec<String>>) -> Result<MethodMatch>
 #[derive(Clone)]
 struct AuthorizationClientConfig {
     roots: Arc<Vec<reqwest::Certificate>>,
+    connect_timeout: Duration,
 }
 
 impl AuthorizationClientConfig {
@@ -987,6 +992,7 @@ impl AuthorizationClientConfig {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             roots: Arc::new(roots),
+            connect_timeout: Duration::from_secs(settings.timeout),
         })
     }
 
@@ -999,6 +1005,8 @@ impl AuthorizationClientConfig {
             .redirect(RedirectPolicy::none())
             .tls_certs_only(self.roots.iter().cloned())
             .identity(identity)
+            // A pooled connection can win while a new handshake continues in the background.
+            .connect_timeout(self.connect_timeout)
             .retry(reqwest::retry::never())
             .build()
             .context("failed to build authorization-service HTTPS client")

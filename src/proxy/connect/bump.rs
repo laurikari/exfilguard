@@ -51,7 +51,16 @@ pub async fn handle_bump<S: Downstream>(
         }
     };
 
+    // The origin can time out waiting for the H2 preface during inner approval.
+    let wait_for_approval = inspected
+        .client_session
+        .lease()
+        .is_some_and(|lease| lease.service.requires_request_approval());
     let (supports_h2, primed) = match probe {
+        UpstreamProbe::Http2 { stream, .. } if wait_for_approval => {
+            drop(stream);
+            (true, None)
+        }
         UpstreamProbe::Http2 { stream, peer } => (
             true,
             Some(PrimedHttp2Upstream {

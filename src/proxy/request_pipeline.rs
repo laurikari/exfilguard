@@ -2,11 +2,37 @@ use std::net::SocketAddr;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use http::StatusCode;
 
 use crate::authentication::ConnectionSession;
 use crate::policy::matcher::PolicySnapshot;
 use crate::proxy::policy_eval::{self, PolicyLogConfig, PolicyOutcome};
 use crate::proxy::request::{ParsedRequest, TargetLog};
+
+pub(crate) struct AuthDenial {
+    pub status: StatusCode,
+    pub challenges: Option<Vec<&'static str>>,
+    pub body_http1: &'static [u8],
+    pub body_http2: &'static str,
+}
+
+impl AuthDenial {
+    pub(crate) fn challenge(snapshot: &PolicySnapshot, peer: SocketAddr) -> Self {
+        Self {
+            status: StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            challenges: Some(crate::authentication::challenges(snapshot, peer.ip())),
+            body_http1: b"proxy authentication required\r\n",
+            body_http2: "proxy authentication required",
+        }
+    }
+
+    const FORBIDDEN: Self = Self {
+        status: StatusCode::FORBIDDEN,
+        challenges: None,
+        body_http1: b"proxy authentication failed\r\n",
+        body_http2: "proxy authentication failed",
+    };
+}
 
 /// The core abstraction for request processing.
 ///
@@ -43,6 +69,7 @@ pub(crate) trait RequestHandler<'req> {
     async fn on_auth_deny(
         &mut self,
         log: policy_eval::RequestLogContext<'req>,
+        denial: AuthDenial,
     ) -> Result<Self::Output>;
 
     async fn on_authorization_service_error(
@@ -76,12 +103,20 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
     let client = snapshot.request_client(peer.ip(), parsed.client_name.as_deref());
     let authorization_service = client.and_then(|client| client.authorization_service.as_ref());
     let lease = session.lease();
+    let auth_denial = || {
+        if session.is_relay() {
+            AuthDenial::FORBIDDEN
+        } else {
+            AuthDenial::challenge(snapshot, peer)
+        }
+    };
     if authorization_service != lease.map(|lease| lease.service.name()) {
         tracing::error!(peer = %peer, "policy client and connection authorization disagree");
         return handler
-            .on_auth_deny(policy_eval::RequestLogContext::new(
-                peer, parsed, target_log,
-            ))
+            .on_auth_deny(
+                policy_eval::RequestLogContext::new(peer, parsed, target_log),
+                auth_denial(),
+            )
             .await;
     }
     let policy_outcome = if let Some(lease) = lease {
@@ -115,12 +150,7 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
                     authorization_token_id = token.correlation(),
                     "proxy authorization denied"
                 );
-                if lease.is_relay() {
-                    return handler
-                        .on_default_deny(policy_eval::DefaultDenyOutcome { log })
-                        .await;
-                }
-                return handler.on_auth_deny(log).await;
+                return handler.on_auth_deny(log, auth_denial()).await;
             }
             Err(crate::authorization::AuthorizationError::Unavailable) => {
                 let log = policy_eval::RequestLogContext::new(peer, parsed, target_log);
@@ -150,9 +180,11 @@ pub(crate) async fn process_request<'req, H: RequestHandler<'req> + Send>(
     });
     if anonymous && snapshot.authentication_available(peer.ip()) {
         match policy_outcome {
-            PolicyOutcome::Deny(outcome) => return handler.on_auth_deny(outcome.log).await,
+            PolicyOutcome::Deny(outcome) => {
+                return handler.on_auth_deny(outcome.log, auth_denial()).await;
+            }
             PolicyOutcome::DefaultDeny(outcome) if parsed.method != http::Method::CONNECT => {
-                return handler.on_auth_deny(outcome.log).await;
+                return handler.on_auth_deny(outcome.log, auth_denial()).await;
             }
             _ => {}
         }

@@ -450,6 +450,12 @@ transport preflight from the inner decision, including across multiplexed
 streams. The service sees the escaped forwarding path and optionally the exact
 query. Both contextual modes suppress URL paths and queries in proxy logs.
 
+In request mode the proxy discards the upstream TLS probe after ALPN selection.
+An origin can time out waiting for the HTTP/2 preface during human approval of
+the first inner request. Opening a fresh connection after approval costs one
+extra TLS handshake per inspected HTTP/2 session. Subsequent streams share
+that connection. Other modes can reuse the probe.
+
 Human approval can take longer than credential preparation. Independent
 deadlines and concurrency pools prevent waiting approvals from occupying the
 slots needed by already authorized downloads. An in-flight lookup is cancelled

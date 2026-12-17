@@ -14,7 +14,7 @@ use crate::proxy::{
     forward_limits::{AllowLogTracker, RequestDeadline, ResponseProgress},
     policy_eval, policy_response,
     request::ParsedRequest,
-    request_pipeline::RequestHandler,
+    request_pipeline::{AuthDenial, RequestHandler},
 };
 
 use super::cache::{CacheEvaluation, evaluate_cache};
@@ -178,20 +178,18 @@ where
     async fn on_auth_deny(
         &mut self,
         log: policy_eval::RequestLogContext<'req>,
+        denial: AuthDenial,
     ) -> Result<Self::Output> {
-        let snapshot = self.app.policies.snapshot();
-        let challenges = crate::authentication::challenges(&snapshot, self.peer.ip());
         super::respond::respond_with_access_log(
             self.reader.get_mut(),
-            http::StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+            denial.status,
             None,
-            b"proxy authentication required\r\n",
-            Some(challenges.as_slice()),
+            denial.body_http1,
+            denial.challenges.as_deref(),
             self.response_body_timeout,
             self.log_tracker.base_bytes(),
             self.log_tracker.elapsed(),
             log.access_log_builder()
-                .status(http::StatusCode::PROXY_AUTHENTICATION_REQUIRED)
                 .decision("DENY")
                 .error_reason("proxy_authentication"),
         )

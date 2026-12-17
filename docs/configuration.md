@@ -193,9 +193,10 @@ and reserves a client connection slot. The first delegated lookup validates
 the token, audience, source constraints and expiry. There is no extra service
 call at bind time. Normal cache expiry and policy reload checks still apply.
 
-The relay socket never selects an anonymous client. A client-supplied
-`Proxy-Authorization` header, even with the same token, is refused with 403
-without a credential challenge. This also applies inside inspected HTTPS.
+The relay socket never selects an anonymous client. An inactive lease or
+failed source constraint returns 403 without a challenge, including on CONNECT.
+A client-supplied `Proxy-Authorization` header, even with the same token,
+also receives 403 without a challenge. This applies inside inspected HTTPS too.
 Requests using the relay omit paths and queries from proxy logs.
 All listeners reject `Proxy-Authorization` in HTTP trailers. With a streaming
 upload the proxy can only detect invalid trailers after receiving the body.
@@ -737,18 +738,26 @@ policy_timeout = 90
 policy_max_concurrency = 16
 ```
 
-`policy_timeout` covers the entire lookup in seconds, including waiting for a
-policy slot. An earlier HTTP request deadline still applies. Timeouts, service
-failures and denials fail closed without replay. Budget for both pools in the
-service. For example, 16 policy slots and 32 credential slots permit up to
-48 simultaneous calls.
+`policy_timeout` covers waiting for a policy slot and the policy service
+exchange in seconds. The service's `timeout` also limits connection setup for
+both endpoints, including TLS. An earlier HTTP request deadline still applies.
+Timeouts, service failures and denials fail closed without replay. Budget for
+both pools in the service. For example, 16 policy slots and 32 credential
+slots permit up to 48 simultaneous calls.
+
+Keep the connection open in both directions while waiting for delegated
+approval. On either listener the proxy treats an HTTP/1 write-side shutdown
+as cancellation when it detects EOF during the lookup. After approval,
+ordinary forwarding semantics apply.
 
 The default mode `token` keeps the original wire format. Use `destination` for
 a host, port and request kind, or `request` to separately authorize each visible
 method, scheme and escaped path, including inside inspected HTTPS. Only
 `request` accepts `policy_include_query = true`. Both contextual modes suppress
 request paths and queries in proxy logs even when `log_queries` is enabled.
-See the [policy request format](authorization-service.md#policy).
+For inspected HTTP/2 in request mode, the proxy uses the CONNECT probe for
+ALPN selection and opens a fresh upstream connection after the first inner
+request is approved. See the [policy request format](authorization-service.md#policy).
 
 Then assign the service in the client configuration:
 
