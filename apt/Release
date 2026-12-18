@@ -1,0 +1,14 @@
+Origin: ExfilGuard
+Label: ExfilGuard
+Suite: stable
+Codename: stable
+Architectures: amd64 arm64
+Components: main
+Description: ExfilGuard APT repository
+Date: Fri, 18 Dec 2026 14:07:35 +0000
+MD5Sum:
+ 9f47d6cbd296a69a4f6540d85ac60b34 1232 Packages
+ 943a8ab9bd7122e8bb768082b0b94e5a 544 Packages.gz
+SHA256:
+ ec75b07e3d88743da947d47d8a74501e64764e8acfe29cbea552a2c96583cb48 1232 Packages
+ 9783e4c9502120e0ea15f16b023118ca875e4e94c8bd303c3bd465813d748b79 544 Packages.gz
